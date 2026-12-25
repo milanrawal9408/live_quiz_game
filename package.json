@@ -1,0 +1,27 @@
+{
+  "name": "live-quiz-game",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-time 9 PM Live Quiz Show (MERN + Socket.IO monorepo)",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "concurrently -n SERVER,CLIENT -c cyan,magenta \"npm --workspace=server run dev\" \"npm --workspace=client run dev\"",
+    "dev:server": "npm --workspace=server run dev",
+    "dev:client": "npm --workspace=client run dev",
+    "build": "npm --workspace=client run build",
+    "start": "npm --workspace=server run start",
+    "seed": "npm --workspace=server run seed",
+    "test": "npm --workspace=server run test",
+    "loadtest": "node scripts/loadtest.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
