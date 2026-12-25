@@ -579,13 +579,33 @@ export function PlayerView({ socket, socketConnected, retryTick = 0 }) {
     setError('');
   };
 
+  const effectiveSession = sessionState || lastSnapshotRef.current?.sessionState;
   const effectiveActiveQuestion = activeQuestion || lastSnapshotRef.current?.activeQuestion;
+  const effectiveLastResult = lastResult || lastSnapshotRef.current?.lastResult;
 
   const timer = useServerTimer({
     expiresAt: effectiveActiveQuestion?.expiresAt,
     durationMs: effectiveActiveQuestion?.durationMs || 10000,
     clockOffsetMs,
     active: Boolean(effectiveActiveQuestion)
+  });
+
+  const playerAutoRun = effectiveSession?.quiz?.autoRun || {
+    enabled: false,
+    revealSeconds: 4,
+    nextQuestionAt: null
+  };
+  const isWaitingNextAutoQuestion =
+    effectiveSession?.quiz?.status === 'QUESTION_ENDED' &&
+    Boolean(playerAutoRun.enabled) &&
+    Boolean(playerAutoRun.nextQuestionAt) &&
+    !effectiveLastResult?.isLastQuestion;
+
+  const revealTimer = useServerTimer({
+    expiresAt: playerAutoRun.nextQuestionAt,
+    durationMs: (playerAutoRun.revealSeconds || 4) * 1000,
+    clockOffsetMs,
+    active: isWaitingNextAutoQuestion
   });
 
   // Throttled + locked submission to prevent double taps on patchy mobile connections
@@ -625,8 +645,6 @@ export function PlayerView({ socket, socketConnected, retryTick = 0 }) {
       }, 350),
     [socket, effectiveActiveQuestion, answerAck]
   );
-
-  const effectiveSession = sessionState || lastSnapshotRef.current?.sessionState;
 
   // Join Screen
   if (!effectiveSession) {
@@ -717,21 +735,7 @@ export function PlayerView({ socket, socketConnected, retryTick = 0 }) {
   }
 
   const { quiz, player } = effectiveSession;
-  const effectiveLastResult = lastResult || lastSnapshotRef.current?.lastResult;
   const isLocked = Boolean(answerAck) || submitting || timer.isExpired;
-  const playerAutoRun = quiz.autoRun || { enabled: false, revealSeconds: 4, nextQuestionAt: null };
-  const isWaitingNextAutoQuestion =
-    quiz.status === 'QUESTION_ENDED' &&
-    Boolean(playerAutoRun.enabled) &&
-    Boolean(playerAutoRun.nextQuestionAt) &&
-    !effectiveLastResult?.isLastQuestion;
-
-  const revealTimer = useServerTimer({
-    expiresAt: playerAutoRun.nextQuestionAt,
-    durationMs: (playerAutoRun.revealSeconds || 4) * 1000,
-    clockOffsetMs,
-    active: isWaitingNextAutoQuestion
-  });
 
   return (
     <div className="grid-2">

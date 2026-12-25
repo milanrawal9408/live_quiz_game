@@ -5,7 +5,7 @@ export const API_BASE = import.meta.env.VITE_API_URL || '';
 
 export function createQuizSocket() {
   return io(SOCKET_URL, {
-    transports: ['websocket', 'polling'],
+    transports: ['polling', 'websocket'],
     reconnection: true,
     reconnectionAttempts: Infinity,
     reconnectionDelay: 600,
