@@ -23,6 +23,7 @@ export function PlayerView({ socket, socketConnected }) {
   const [sessionState, setSessionState] = useState(null); // full server sync state
   const [activeQuestion, setActiveQuestion] = useState(null);
   const [lastResult, setLastResult] = useState(null);
+  const [finalResults, setFinalResults] = useState(null);
   const [leaderboard, setLeaderboard] = useState({ top: [], totalPlayers: 0, myRank: null });
   const [selectedOption, setSelectedOption] = useState(null);
   const [answerAck, setAnswerAck] = useState(null);
@@ -56,10 +57,12 @@ export function PlayerView({ socket, socketConnected }) {
           : null
       );
       setLastResult(null);
+      setFinalResults(null);
       setPersonalOutcome(null);
     } else {
       setActiveQuestion(null);
       setLastResult(data.lastQuestionResult || null);
+      setFinalResults(data.finalResults || null);
       setPersonalOutcome(data.lastQuestionResult?.yourAnswer || null);
       setSelectedOption(data.lastQuestionResult?.yourAnswer?.selectedOptionIndex ?? null);
       setAnswerAck(null);
@@ -116,6 +119,7 @@ export function PlayerView({ socket, socketConnected }) {
       setClockOffsetMs(computeClockOffset(payload.serverNow));
       setActiveQuestion({ ...payload, hasAnswered: false, selectedOptionIndex: null });
       setLastResult(null);
+      setFinalResults(null);
       setSelectedOption(null);
       setAnswerAck(null);
       setPersonalOutcome(null);
@@ -128,6 +132,7 @@ export function PlayerView({ socket, socketConnected }) {
               quiz: {
                 ...prev.quiz,
                 status: 'QUESTION_ACTIVE',
+                phase: 'question_active',
                 activeQuestionIndex: payload.questionIndex
               }
             }
@@ -140,7 +145,7 @@ export function PlayerView({ socket, socketConnected }) {
       setActiveQuestion((prevActive) => {
         setLastResult({
           ...payload,
-          question: prevActive?.question || null
+          question: payload.question || prevActive?.question || null
         });
         return null;
       });
@@ -151,6 +156,7 @@ export function PlayerView({ socket, socketConnected }) {
               quiz: {
                 ...prev.quiz,
                 status: 'QUESTION_ENDED',
+                phase: 'question_ended',
                 activeQuestionIndex: payload.questionIndex
               }
             }
@@ -176,6 +182,12 @@ export function PlayerView({ socket, socketConnected }) {
                 rank: payload.rank,
                 score: payload.score,
                 correctCount: payload.correctCount,
+                accuracy:
+                  payload.accuracy !== undefined
+                    ? payload.accuracy
+                    : prev.quiz?.totalQuestions > 0
+                      ? Math.round(((payload.correctCount || 0) / prev.quiz.totalQuestions) * 100)
+                      : 0,
                 totalPlayers: payload.totalPlayers
               }
             }
@@ -204,6 +216,9 @@ export function PlayerView({ socket, socketConnected }) {
 
     const onQuizFinished = (payload) => {
       setActiveQuestion(null);
+      if (payload.lastQuestionResult) {
+        setLastResult((prev) => prev || payload.lastQuestionResult);
+      }
       if (payload.leaderboard) {
         setLeaderboard((prev) => ({
           ...prev,
@@ -211,8 +226,13 @@ export function PlayerView({ socket, socketConnected }) {
           totalPlayers: payload.leaderboard.totalPlayers ?? prev.totalPlayers
         }));
       }
+      setFinalResults({
+        podium: payload.podium || payload.leaderboard?.top?.slice(0, 3) || [],
+        leaderboard: payload.leaderboard || { top: [], totalPlayers: 0 },
+        totalQuestions: payload.totalQuestions
+      });
       setSessionState((prev) =>
-        prev ? { ...prev, quiz: { ...prev.quiz, status: 'FINISHED' } } : prev
+        prev ? { ...prev, quiz: { ...prev.quiz, status: 'FINISHED', phase: 'finished' } } : prev
       );
     };
 
@@ -222,23 +242,44 @@ export function PlayerView({ socket, socketConnected }) {
         setSessionState(null);
         setActiveQuestion(null);
         setLastResult(null);
+        setFinalResults(null);
         return;
       }
       setActiveQuestion(null);
       setLastResult(null);
+      setFinalResults(null);
       setSelectedOption(null);
       setAnswerAck(null);
       setPersonalOutcome(null);
+      setAnswerCount(0);
+      setError('');
       setLeaderboard(payload.leaderboard || { top: [], totalPlayers: 0, myRank: null });
-      setSessionState((prev) =>
-        prev
-          ? {
-              ...prev,
-              quiz: { ...prev.quiz, status: 'LOBBY', activeQuestionIndex: -1 },
-              player: { ...prev.player, score: 0, correctCount: 0, rank: null }
-            }
-          : prev
-      );
+      setSessionState((prev) => {
+        if (!prev) return prev;
+        const nextCode = payload.code || prev.quiz.code;
+        saveSession({
+          playerId: prev.player.playerId,
+          playerName: prev.player.name,
+          quizCode: nextCode
+        });
+        const resetScores = payload.resetScores !== undefined ? payload.resetScores : true;
+        return {
+          ...prev,
+          quiz: {
+            ...prev.quiz,
+            quizId: payload.quizId || prev.quiz.quizId,
+            code: nextCode,
+            title: payload.title || prev.quiz.title,
+            totalQuestions: payload.totalQuestions ?? prev.quiz.totalQuestions,
+            status: 'LOBBY',
+            phase: 'lobby',
+            activeQuestionIndex: -1
+          },
+          player: resetScores
+            ? { ...prev.player, score: 0, correctCount: 0, accuracy: 0, rank: null }
+            : prev.player
+        };
+      });
     };
 
     socket.on('question_started', onQuestionStarted);
@@ -249,6 +290,7 @@ export function PlayerView({ socket, socketConnected }) {
     socket.on('answer_count_update', onAnswerCountUpdate);
     socket.on('quiz_finished', onQuizFinished);
     socket.on('quiz_reset', onQuizReset);
+    socket.on('new_quiz_started', onQuizReset);
 
     return () => {
       socket.off('question_started', onQuestionStarted);
@@ -259,6 +301,7 @@ export function PlayerView({ socket, socketConnected }) {
       socket.off('answer_count_update', onAnswerCountUpdate);
       socket.off('quiz_finished', onQuizFinished);
       socket.off('quiz_reset', onQuizReset);
+      socket.off('new_quiz_started', onQuizReset);
     };
   }, [socket, socketConnected, attemptAutoRejoin]);
 
@@ -540,8 +583,8 @@ export function PlayerView({ socket, socketConnected }) {
           </section>
         )}
 
-        {/* Question Reveal State */}
-        {quiz.status === 'QUESTION_ENDED' && lastResult && (
+        {/* Question Reveal State (also shown above final podium when last question ends) */}
+        {(quiz.status === 'QUESTION_ENDED' || quiz.status === 'FINISHED') && lastResult && (
           <section className="card">
             <div className="card-header">
               <span className="pill">
@@ -596,23 +639,94 @@ export function PlayerView({ socket, socketConnected }) {
           </section>
         )}
 
-        {/* Finished Podium State */}
-        {quiz.status === 'FINISHED' && (
-          <section className="card">
-            <div className="card-header">
-              <h2 className="card-title" style={{ fontSize: '1.2rem' }}>🏆 Show Complete!</h2>
-              <span className="pill live">Final Results</span>
-            </div>
-            <p style={{ marginTop: 0 }}>
-              You finished <strong>#{player.rank || '—'}</strong> out of{' '}
-              <strong>{leaderboard.totalPlayers}</strong> players with{' '}
-              <strong>{player.score.toLocaleString()} points</strong> ({player.correctCount} correct).
-            </p>
-            <p className="muted" style={{ marginBottom: 0 }}>
-              Check the final podium on the leaderboard!
-            </p>
-          </section>
-        )}
+        {/* Final Results & Podium State (only after last question timer expires) */}
+        {quiz.status === 'FINISHED' && (() => {
+          const totalQs = finalResults?.totalQuestions || quiz.totalQuestions || 0;
+          const accuracy =
+            player.accuracy !== undefined
+              ? player.accuracy
+              : totalQs > 0
+                ? Math.round(((player.correctCount || 0) / totalQs) * 100)
+                : 0;
+          const podium = finalResults?.podium || leaderboard.top.slice(0, 3);
+          const standings = finalResults?.leaderboard?.top || leaderboard.top;
+
+          return (
+            <section className="card">
+              <div className="card-header">
+                <h2 className="card-title" style={{ fontSize: '1.2rem' }}>🏆 Final Results & Podium</h2>
+                <span className="pill live">Show Complete</span>
+              </div>
+
+              <div className="stats-row" style={{ marginBottom: '0.9rem' }}>
+                <div className="stat-box">
+                  <div className="stat-label">Final Rank</div>
+                  <div className="stat-value is-accent">
+                    {player.rank ? `#${player.rank}` : '—'}
+                  </div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-label">Total Score</div>
+                  <div className="stat-value">{player.score.toLocaleString()}</div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-label">Accuracy</div>
+                  <div className="stat-value">
+                    {accuracy}%
+                  </div>
+                </div>
+              </div>
+
+              {podium.length > 0 && (
+                <div className="podium-grid">
+                  {podium.map((entry, idx) => (
+                    <div key={entry.playerId} className={`podium-card ${idx === 0 ? 'first' : ''}`}>
+                      <div className="podium-place">
+                        {idx === 0 ? '1st Place' : idx === 1 ? '2nd Place' : '3rd Place'}
+                      </div>
+                      <div className="podium-name" title={entry.name}>
+                        {entry.name} {entry.playerId === player.playerId ? '(You)' : ''}
+                      </div>
+                      <div className="podium-score">{entry.score.toLocaleString()} pts</div>
+                      <div className="podium-accuracy">
+                        {entry.accuracy !== undefined
+                          ? `${entry.accuracy}% accuracy`
+                          : `${entry.correctCount || 0}/${totalQs} correct`}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {standings.length > 0 && (
+                <div className="leaderboard-list">
+                  {standings.map((entry) => {
+                    const isMe = entry.playerId === player.playerId;
+                    return (
+                      <div key={entry.playerId} className={`lb-row ${isMe ? 'me' : ''}`}>
+                        <div className="lb-left">
+                          <span className={`lb-rank ${entry.rank === 1 ? 'is-first' : ''}`}>#{entry.rank}</span>
+                          <span className="lb-name">
+                            {entry.name} {isMe ? '(You)' : ''}
+                          </span>
+                        </div>
+                        <div className="lb-score">
+                          {entry.score.toLocaleString()} pts
+                          {entry.accuracy !== undefined ? ` • ${entry.accuracy}%` : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="waiting-banner" role="status">
+                <span>Host is starting a new quiz...</span>
+                <span className="pill accent">Stand by</span>
+              </div>
+            </section>
+          );
+        })()}
       </div>
 
       <Leaderboard

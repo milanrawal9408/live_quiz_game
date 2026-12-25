@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { API_BASE, computeClockOffset, emitWithAck } from '../utils/socket.js';
 import { getSavedHostSecret, saveHostSecret } from '../utils/storage.js';
 import { useServerTimer } from '../hooks/useServerTimer.js';
@@ -16,6 +16,22 @@ export function HostView({ socket, socketConnected }) {
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // New Quiz Round controls
+  const [newQuizTargetId, setNewQuizTargetId] = useState('');
+  const [newQuizResetScores, setNewQuizResetScores] = useState(true);
+  const [newQuizAutoStart, setNewQuizAutoStart] = useState(false);
+  const [queuedNewQuiz, setQueuedNewQuiz] = useState(false);
+
+  const queuedNewQuizRef = useRef(false);
+  queuedNewQuizRef.current = queuedNewQuiz;
+  const newQuizConfigRef = useRef({});
+  newQuizConfigRef.current = {
+    targetQuizId: newQuizTargetId || selectedQuizId,
+    resetScores: newQuizResetScores,
+    autoStart: newQuizAutoStart,
+    hostSecret
+  };
 
   // Quick Create Quiz form state
   const [showCreate, setShowCreate] = useState(false);
@@ -76,10 +92,45 @@ export function HostView({ socket, socketConnected }) {
   );
 
   useEffect(() => {
+    if (selectedQuizId) {
+      setNewQuizTargetId((prev) => prev || selectedQuizId);
+    }
+  }, [selectedQuizId]);
+
+  useEffect(() => {
     if (authenticated && selectedQuizId && socketConnected) {
       joinHostRoom(selectedQuizId, hostSecret);
     }
   }, [authenticated, selectedQuizId, socketConnected, hostSecret, joinHostRoom]);
+
+  const startNewQuizRound = useCallback(
+    async (quizIdOverride = null) => {
+      const activeId = quizIdOverride || hostState?.quiz?.quizId || selectedQuizId;
+      if (!activeId) return;
+      const cfg = newQuizConfigRef.current;
+      setBusy(true);
+      setError('');
+      const res = await emitWithAck(socket, 'host_start_new_quiz', {
+        quizId: activeId,
+        targetQuizId: cfg.targetQuizId || activeId,
+        resetScores: cfg.resetScores,
+        autoStart: cfg.autoStart,
+        hostSecret: cfg.hostSecret
+      });
+      setBusy(false);
+      if (!res?.ok) {
+        setError(res?.message || 'Failed to start new quiz round.');
+        return;
+      }
+      if (res.quizId && res.quizId !== selectedQuizId) {
+        setSelectedQuizId(res.quizId);
+      }
+    },
+    [socket, hostState?.quiz?.quizId, selectedQuizId]
+  );
+
+  const startNewQuizRef = useRef(startNewQuizRound);
+  startNewQuizRef.current = startNewQuizRound;
 
   useEffect(() => {
     if (!socket) return undefined;
@@ -93,12 +144,14 @@ export function HostView({ socket, socketConnected }) {
               quiz: {
                 ...prev.quiz,
                 status: 'QUESTION_ACTIVE',
+                phase: 'question_active',
                 activeQuestionIndex: payload.questionIndex,
                 questionStartedAt: payload.startedAt,
                 questionExpiresAt: payload.expiresAt
               },
               distribution: payload.distribution || [],
-              totalVotes: 0
+              totalVotes: 0,
+              finalResults: null
             }
           : prev
       );
@@ -121,13 +174,17 @@ export function HostView({ socket, socketConnected }) {
         prev
           ? {
               ...prev,
-              quiz: { ...prev.quiz, status: 'QUESTION_ENDED' },
+              quiz: { ...prev.quiz, status: 'QUESTION_ENDED', phase: 'question_ended' },
               distribution: payload.distribution || prev.distribution,
               totalVotes: payload.totalVotes ?? prev.totalVotes,
               leaderboard: payload.leaderboard || prev.leaderboard
             }
           : prev
       );
+      if (queuedNewQuizRef.current && !payload.isLastQuestion) {
+        setQueuedNewQuiz(false);
+        startNewQuizRef.current(payload.quizId);
+      }
     };
 
     const onLobbyUpdate = (payload) => {
@@ -149,31 +206,48 @@ export function HostView({ socket, socketConnected }) {
         prev
           ? {
               ...prev,
-              quiz: { ...prev.quiz, status: 'FINISHED' },
-              leaderboard: payload.leaderboard || prev.leaderboard
+              quiz: { ...prev.quiz, status: 'FINISHED', phase: 'finished' },
+              leaderboard: payload.leaderboard || prev.leaderboard,
+              finalResults: {
+                podium: payload.podium || [],
+                leaderboard: payload.leaderboard || prev.leaderboard,
+                totalQuestions: payload.totalQuestions
+              }
             }
           : prev
       );
+      if (queuedNewQuizRef.current) {
+        setQueuedNewQuiz(false);
+        startNewQuizRef.current(payload.quizId);
+      }
     };
 
     const onQuizReset = (payload) => {
+      setQueuedNewQuiz(false);
       setHostState((prev) =>
         prev
           ? {
               ...prev,
-              quiz: {
-                ...prev.quiz,
-                status: 'LOBBY',
-                activeQuestionIndex: -1,
-                questionStartedAt: null,
-                questionExpiresAt: null
-              },
+              quiz: payload.quiz
+                ? payload.quiz
+                : {
+                    ...prev.quiz,
+                    status: 'LOBBY',
+                    phase: 'lobby',
+                    activeQuestionIndex: -1,
+                    questionStartedAt: null,
+                    questionExpiresAt: null
+                  },
               distribution: [],
               totalVotes: 0,
+              finalResults: null,
               leaderboard: payload.leaderboard || { top: [], totalPlayers: 0 }
             }
           : prev
       );
+      if (payload.quizId) {
+        setSelectedQuizId(payload.quizId);
+      }
     };
 
     socket.on('host:question_started', onHostQuestionStarted);
@@ -182,6 +256,7 @@ export function HostView({ socket, socketConnected }) {
     socket.on('lobby_update', onLobbyUpdate);
     socket.on('host:quiz_finished', onQuizFinished);
     socket.on('host:quiz_reset', onQuizReset);
+    socket.on('host:new_quiz_started', onQuizReset);
 
     return () => {
       socket.off('host:question_started', onHostQuestionStarted);
@@ -190,6 +265,7 @@ export function HostView({ socket, socketConnected }) {
       socket.off('lobby_update', onLobbyUpdate);
       socket.off('host:quiz_finished', onQuizFinished);
       socket.off('host:quiz_reset', onQuizReset);
+      socket.off('host:new_quiz_started', onQuizReset);
     };
   }, [socket]);
 
@@ -328,7 +404,11 @@ export function HostView({ socket, socketConnected }) {
               id="quiz-select"
               className="select"
               value={selectedQuizId}
-              onChange={(e) => setSelectedQuizId(e.target.value)}
+              disabled={activeQuiz?.status === 'QUESTION_ACTIVE'}
+              onChange={(e) => {
+                setSelectedQuizId(e.target.value);
+                setNewQuizTargetId(e.target.value);
+              }}
             >
               {quizzes.map((q) => (
                 <option key={q.quizId} value={q.quizId}>
@@ -342,7 +422,7 @@ export function HostView({ socket, socketConnected }) {
             <>
               <div className="stats-row" style={{ marginBottom: '0.9rem' }}>
                 <div className="stat-box">
-                  <div className="stat-label">Status</div>
+                  <div className="stat-label">Phase</div>
                   <div className="stat-value is-status">{activeQuiz.status}</div>
                 </div>
                 <div className="stat-box">
@@ -401,21 +481,10 @@ export function HostView({ socket, socketConnected }) {
                   </button>
                 )}
 
-                {activeQuiz.status === 'QUESTION_ENDED' && !hasNextQuestion && (
-                  <button
-                    type="button"
-                    className="btn btn-success"
-                    disabled={busy}
-                    onClick={() => runHostCommand('host:finish_quiz')}
-                  >
-                    🏆 Finish Show & Reveal Podium
-                  </button>
-                )}
-
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  disabled={busy}
+                  disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
                   onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: false })}
                 >
                   ↺ Reset Scores
@@ -423,10 +492,102 @@ export function HostView({ socket, socketConnected }) {
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  disabled={busy}
+                  disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
                   onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: true })}
                 >
                   🗑 Clear All
+                </button>
+              </div>
+
+              <div className="section-divider">
+                <div className="card-header" style={{ marginBottom: '0.65rem' }}>
+                  <h2 className="card-title" style={{ fontSize: '0.98rem' }}>Start New Quiz Round</h2>
+                  {activeQuiz.status === 'QUESTION_ACTIVE' ? (
+                    <span className="pill warn">Wait for timer to end ({timer.secondsLeft}s)</span>
+                  ) : activeQuiz.status === 'LOBBY' ? (
+                    <span className="pill">Start Q1 first</span>
+                  ) : (
+                    <span className="pill live">Ready for New Quiz</span>
+                  )}
+                </div>
+
+                {quizzes.length > 1 && (
+                  <div className="field-group" style={{ marginBottom: '0.75rem' }}>
+                    <label className="field-label" htmlFor="new-quiz-target">
+                      Next Quiz Room
+                    </label>
+                    <select
+                      id="new-quiz-target"
+                      className="select"
+                      value={newQuizTargetId || selectedQuizId}
+                      onChange={(e) => setNewQuizTargetId(e.target.value)}
+                    >
+                      {quizzes.map((q) => (
+                        <option key={q.quizId} value={q.quizId}>
+                          {q.code} — {q.title} ({q.questions.length} Qs)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="control-row">
+                  <div className="segmented" role="group" aria-label="Score mode">
+                    <button
+                      type="button"
+                      className={newQuizResetScores ? 'active' : ''}
+                      onClick={() => setNewQuizResetScores(true)}
+                    >
+                      Fresh Scores
+                    </button>
+                    <button
+                      type="button"
+                      className={!newQuizResetScores ? 'active' : ''}
+                      onClick={() => setNewQuizResetScores(false)}
+                    >
+                      Carry Scores
+                    </button>
+                  </div>
+
+                  <label className="toggle-chip">
+                    <input
+                      type="checkbox"
+                      checked={newQuizAutoStart}
+                      onChange={(e) => setNewQuizAutoStart(e.target.checked)}
+                    />
+                    <span>Auto-start Q1</span>
+                  </label>
+
+                  {activeQuiz.status === 'QUESTION_ACTIVE' && (
+                    <label className={`toggle-chip ${queuedNewQuiz ? 'armed' : ''}`}>
+                      <input
+                        type="checkbox"
+                        checked={queuedNewQuiz}
+                        onChange={(e) => setQueuedNewQuiz(e.target.checked)}
+                      />
+                      <span>
+                        {queuedNewQuiz ? 'Queued — starts at 0.0s' : 'Queue after countdown'}
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-primary btn-block"
+                  disabled={
+                    busy ||
+                    !socketConnected ||
+                    activeQuiz.status === 'QUESTION_ACTIVE' ||
+                    activeQuiz.status === 'LOBBY'
+                  }
+                  onClick={() => startNewQuizRound()}
+                >
+                  {activeQuiz.status === 'QUESTION_ACTIVE'
+                    ? `Wait for timer to end (${timer.secondsLeft}s)`
+                    : newQuizAutoStart
+                      ? '▶ Start New Quiz (Auto-Start Q1)'
+                      : '↻ Start New Quiz'}
                 </button>
               </div>
             </>
@@ -511,6 +672,33 @@ export function HostView({ socket, socketConnected }) {
                 );
               })}
             </div>
+          </section>
+        )}
+
+        {activeQuiz?.status === 'FINISHED' && (
+          <section className="card">
+            <div className="card-header">
+              <h2 className="card-title">🏆 Final Results & Podium</h2>
+              <span className="pill live">Show Complete</span>
+            </div>
+            {(hostState?.finalResults?.podium || hostState?.leaderboard?.top?.slice(0, 3) || []).length > 0 ? (
+              <div className="podium-grid">
+                {(hostState?.finalResults?.podium || hostState?.leaderboard?.top?.slice(0, 3) || []).map((entry, idx) => (
+                  <div key={entry.playerId} className={`podium-card ${idx === 0 ? 'first' : ''}`}>
+                    <div className="podium-place">
+                      {idx === 0 ? '1st Place' : idx === 1 ? '2nd Place' : '3rd Place'}
+                    </div>
+                    <div className="podium-name" title={entry.name}>{entry.name}</div>
+                    <div className="podium-score">{entry.score.toLocaleString()} pts</div>
+                    <div className="podium-accuracy">
+                      {entry.accuracy !== undefined ? `${entry.accuracy}% accuracy` : `${entry.correctCount || 0} correct`}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="muted" style={{ margin: 0 }}>No players scored in this round.</p>
+            )}
           </section>
         )}
       </div>
