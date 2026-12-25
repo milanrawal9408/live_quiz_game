@@ -52,13 +52,13 @@ export function registerSocketHandlers(io, engine, config) {
       }
     });
 
-    socket.on('rejoin_quiz', async (payload = {}, ack) => {
+    const handleRejoinOrSync = async (payload = {}, ack, eventName = 'rejoin_state') => {
       if (!checkRate(ack, 2)) return;
       try {
         const result = await engine.rejoinQuiz({
           quizCode: payload.quizCode,
-          quizId: payload.quizId,
-          playerId: payload.playerId
+          quizId: payload.quizId || socket.data.quizId,
+          playerId: payload.playerId || socket.data.playerId
         });
 
         if (!result.ok) {
@@ -71,13 +71,16 @@ export function registerSocketHandlers(io, engine, config) {
         socket.data.playerId = result.player.playerId;
         socket.data.role = 'player';
 
-        socket.emit('rejoin_state', result);
+        socket.emit(eventName, result);
         return reply(ack, result);
       } catch (err) {
         console.error('[Socket] rejoin_quiz error:', err);
         return reply(ack, { ok: false, code: 'SERVER_ERROR', message: 'Failed to rejoin quiz.' });
       }
-    });
+    };
+
+    socket.on('rejoin_quiz', (payload = {}, ack) => handleRejoinOrSync(payload, ack, 'rejoin_state'));
+    socket.on('get_room_state', (payload = {}, ack) => handleRejoinOrSync(payload, ack, 'room_state'));
 
     socket.on('submit_answer', async (payload = {}, ack) => {
       if (!checkRate(ack, 2)) return;
@@ -151,6 +154,8 @@ export function registerSocketHandlers(io, engine, config) {
           targetQuizId: payload.targetQuizId || null,
           resetScores: payload.resetScores !== undefined ? Boolean(payload.resetScores) : true,
           autoStart: Boolean(payload.autoStart),
+          autoRun: Boolean(payload.autoRun),
+          revealSeconds: payload.revealSeconds,
           cycleNext: Boolean(payload.cycleNext)
         });
         return reply(ack, result);
@@ -159,6 +164,53 @@ export function registerSocketHandlers(io, engine, config) {
         return reply(ack, { ok: false, code: 'SERVER_ERROR', message: 'Failed to start new quiz.' });
       }
     };
+
+    socket.on('host_start_auto_quiz', async (payload = {}, ack) => {
+      if (!checkRate(ack, 2)) return;
+      try {
+        if (!requireAuthorizedHost(payload, ack)) return;
+        const quizId = payload.quizId || socket.data.quizId;
+        const result = await engine.startAutoQuiz(quizId, {
+          targetQuizId: payload.targetQuizId || null,
+          resetScores: payload.resetScores !== undefined ? Boolean(payload.resetScores) : true,
+          revealSeconds: payload.revealSeconds ?? 4,
+          cycleNext: Boolean(payload.cycleNext)
+        });
+        return reply(ack, result);
+      } catch (err) {
+        console.error('[Socket] host_start_auto_quiz error:', err);
+        return reply(ack, { ok: false, code: 'SERVER_ERROR', message: 'Failed to start auto quiz.' });
+      }
+    });
+
+    socket.on('host_set_auto_run', async (payload = {}, ack) => {
+      if (!checkRate(ack, 2)) return;
+      try {
+        if (!requireAuthorizedHost(payload, ack)) return;
+        const quizId = payload.quizId || socket.data.quizId;
+        const result = await engine.setAutoRun(quizId, {
+          enabled: payload.enabled,
+          revealSeconds: payload.revealSeconds
+        });
+        return reply(ack, result);
+      } catch (err) {
+        console.error('[Socket] host_set_auto_run error:', err);
+        return reply(ack, { ok: false, code: 'SERVER_ERROR', message: 'Failed to update auto-run.' });
+      }
+    });
+
+    socket.on('host_stop_autorun', async (payload = {}, ack) => {
+      if (!checkRate(ack, 2)) return;
+      try {
+        if (!requireAuthorizedHost(payload, ack)) return;
+        const quizId = payload.quizId || socket.data.quizId;
+        const result = await engine.setAutoRun(quizId, { enabled: false });
+        return reply(ack, result);
+      } catch (err) {
+        console.error('[Socket] host_stop_autorun error:', err);
+        return reply(ack, { ok: false, code: 'SERVER_ERROR', message: 'Failed to stop auto-run.' });
+      }
+    });
 
     socket.on('host:start_quiz', async (payload = {}, ack) => {
       if (!checkRate(ack, 2)) return;

@@ -7,7 +7,7 @@ import { Leaderboard } from '../components/Leaderboard.jsx';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'];
 
-export function HostView({ socket, socketConnected }) {
+export function HostView({ socket, socketConnected, retryTick = 0 }) {
   const [hostSecret, setHostSecret] = useState(() => getSavedHostSecret() || 'host-9pm-secret');
   const [authenticated, setAuthenticated] = useState(false);
   const [quizzes, setQuizzes] = useState([]);
@@ -17,10 +17,11 @@ export function HostView({ socket, socketConnected }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  // New Quiz Round controls
+  // New Quiz & Auto-Run controls
   const [newQuizTargetId, setNewQuizTargetId] = useState('');
   const [newQuizResetScores, setNewQuizResetScores] = useState(true);
-  const [newQuizAutoStart, setNewQuizAutoStart] = useState(false);
+  const [preferredAutoRun, setPreferredAutoRun] = useState(true);
+  const [revealSeconds, setRevealSeconds] = useState(4);
   const [queuedNewQuiz, setQueuedNewQuiz] = useState(false);
 
   const queuedNewQuizRef = useRef(false);
@@ -29,7 +30,8 @@ export function HostView({ socket, socketConnected }) {
   newQuizConfigRef.current = {
     targetQuizId: newQuizTargetId || selectedQuizId,
     resetScores: newQuizResetScores,
-    autoStart: newQuizAutoStart,
+    autoRun: preferredAutoRun,
+    revealSeconds,
     hostSecret
   };
 
@@ -83,6 +85,12 @@ export function HostView({ socket, socketConnected }) {
       if (res?.ok) {
         setClockOffsetMs(computeClockOffset(res.serverNow));
         setHostState(res);
+        if (res.quiz?.autoRun) {
+          setRevealSeconds(res.quiz.autoRun.revealSeconds || 4);
+          if (res.quiz.status !== 'LOBBY') {
+            setPreferredAutoRun(Boolean(res.quiz.autoRun.enabled));
+          }
+        }
         setError('');
       } else {
         setError(res?.message || 'Failed to sync host room.');
@@ -101,7 +109,7 @@ export function HostView({ socket, socketConnected }) {
     if (authenticated && selectedQuizId && socketConnected) {
       joinHostRoom(selectedQuizId, hostSecret);
     }
-  }, [authenticated, selectedQuizId, socketConnected, hostSecret, joinHostRoom]);
+  }, [authenticated, selectedQuizId, socketConnected, retryTick, hostSecret, joinHostRoom]);
 
   const startNewQuizRound = useCallback(
     async (quizIdOverride = null) => {
@@ -110,16 +118,19 @@ export function HostView({ socket, socketConnected }) {
       const cfg = newQuizConfigRef.current;
       setBusy(true);
       setError('');
-      const res = await emitWithAck(socket, 'host_start_new_quiz', {
+      const eventName = cfg.autoRun ? 'host_start_auto_quiz' : 'host_start_new_quiz';
+      const res = await emitWithAck(socket, eventName, {
         quizId: activeId,
         targetQuizId: cfg.targetQuizId || activeId,
         resetScores: cfg.resetScores,
-        autoStart: cfg.autoStart,
+        autoStart: Boolean(cfg.autoRun),
+        autoRun: Boolean(cfg.autoRun),
+        revealSeconds: cfg.revealSeconds,
         hostSecret: cfg.hostSecret
       });
       setBusy(false);
       if (!res?.ok) {
-        setError(res?.message || 'Failed to start new quiz round.');
+        setError(res?.message || 'Failed to start quiz round.');
         return;
       }
       if (res.quizId && res.quizId !== selectedQuizId) {
@@ -129,6 +140,35 @@ export function HostView({ socket, socketConnected }) {
     [socket, hostState?.quiz?.quizId, selectedQuizId]
   );
 
+  const handleToggleAutoRun = async (nextEnabled) => {
+    setPreferredAutoRun(nextEnabled);
+    if (!hostState?.quiz?.quizId) return;
+    setError('');
+    const res = await emitWithAck(socket, 'host_set_auto_run', {
+      quizId: hostState.quiz.quizId,
+      enabled: nextEnabled,
+      revealSeconds,
+      hostSecret
+    });
+    if (!res?.ok) {
+      setError(res?.message || 'Failed to update Auto-Run setting.');
+    }
+  };
+
+  const handleRevealSecondsChange = async (nextSec) => {
+    setRevealSeconds(nextSec);
+    if (!hostState?.quiz?.quizId) return;
+    const res = await emitWithAck(socket, 'host_set_auto_run', {
+      quizId: hostState.quiz.quizId,
+      enabled: activeAutoRunEnabled,
+      revealSeconds: nextSec,
+      hostSecret
+    });
+    if (!res?.ok) {
+      setError(res?.message || 'Failed to update reveal duration.');
+    }
+  };
+
   const startNewQuizRef = useRef(startNewQuizRound);
   startNewQuizRef.current = startNewQuizRound;
 
@@ -137,6 +177,9 @@ export function HostView({ socket, socketConnected }) {
 
     const onHostQuestionStarted = (payload) => {
       setClockOffsetMs(computeClockOffset(payload.serverNow));
+      if (payload.autoRun) {
+        setPreferredAutoRun(Boolean(payload.autoRun.enabled));
+      }
       setHostState((prev) =>
         prev
           ? {
@@ -145,6 +188,8 @@ export function HostView({ socket, socketConnected }) {
                 ...prev.quiz,
                 status: 'QUESTION_ACTIVE',
                 phase: 'question_active',
+                runId: payload.runId || prev.quiz.runId,
+                autoRun: payload.autoRun || prev.quiz.autoRun,
                 activeQuestionIndex: payload.questionIndex,
                 questionStartedAt: payload.startedAt,
                 questionExpiresAt: payload.expiresAt
@@ -170,11 +215,20 @@ export function HostView({ socket, socketConnected }) {
     };
 
     const onHostQuestionEnded = (payload) => {
+      setClockOffsetMs(computeClockOffset(payload.serverNow));
+      if (payload.autoRun) {
+        setPreferredAutoRun(Boolean(payload.autoRun.enabled));
+      }
       setHostState((prev) =>
         prev
           ? {
               ...prev,
-              quiz: { ...prev.quiz, status: 'QUESTION_ENDED', phase: 'question_ended' },
+              quiz: {
+                ...prev.quiz,
+                status: 'QUESTION_ENDED',
+                phase: 'question_ended',
+                autoRun: payload.autoRun || prev.quiz.autoRun
+              },
               distribution: payload.distribution || prev.distribution,
               totalVotes: payload.totalVotes ?? prev.totalVotes,
               leaderboard: payload.leaderboard || prev.leaderboard
@@ -185,6 +239,25 @@ export function HostView({ socket, socketConnected }) {
         setQueuedNewQuiz(false);
         startNewQuizRef.current(payload.quizId);
       }
+    };
+
+    const onAutoRunUpdated = (payload) => {
+      setClockOffsetMs(computeClockOffset(payload.serverNow));
+      if (payload.autoRun) {
+        setPreferredAutoRun(Boolean(payload.autoRun.enabled));
+        setRevealSeconds(payload.autoRun.revealSeconds || 4);
+      }
+      setHostState((prev) =>
+        prev && prev.quiz.quizId === payload.quizId
+          ? {
+              ...prev,
+              quiz: {
+                ...prev.quiz,
+                autoRun: payload.autoRun || prev.quiz.autoRun
+              }
+            }
+          : prev
+      );
     };
 
     const onLobbyUpdate = (payload) => {
@@ -206,7 +279,12 @@ export function HostView({ socket, socketConnected }) {
         prev
           ? {
               ...prev,
-              quiz: { ...prev.quiz, status: 'FINISHED', phase: 'finished' },
+              quiz: {
+                ...prev.quiz,
+                status: 'FINISHED',
+                phase: 'finished',
+                autoRun: payload.autoRun || prev.quiz.autoRun
+              },
               leaderboard: payload.leaderboard || prev.leaderboard,
               finalResults: {
                 podium: payload.podium || [],
@@ -224,6 +302,9 @@ export function HostView({ socket, socketConnected }) {
 
     const onQuizReset = (payload) => {
       setQueuedNewQuiz(false);
+      if (payload.autoRun) {
+        setPreferredAutoRun(Boolean(payload.autoRun.enabled));
+      }
       setHostState((prev) =>
         prev
           ? {
@@ -234,6 +315,8 @@ export function HostView({ socket, socketConnected }) {
                     ...prev.quiz,
                     status: 'LOBBY',
                     phase: 'lobby',
+                    runId: payload.runId || prev.quiz.runId,
+                    autoRun: payload.autoRun || prev.quiz.autoRun,
                     activeQuestionIndex: -1,
                     questionStartedAt: null,
                     questionExpiresAt: null
@@ -253,6 +336,7 @@ export function HostView({ socket, socketConnected }) {
     socket.on('host:question_started', onHostQuestionStarted);
     socket.on('host:answer_progress', onAnswerProgress);
     socket.on('host:question_ended', onHostQuestionEnded);
+    socket.on('host:auto_run_updated', onAutoRunUpdated);
     socket.on('lobby_update', onLobbyUpdate);
     socket.on('host:quiz_finished', onQuizFinished);
     socket.on('host:quiz_reset', onQuizReset);
@@ -262,6 +346,7 @@ export function HostView({ socket, socketConnected }) {
       socket.off('host:question_started', onHostQuestionStarted);
       socket.off('host:answer_progress', onAnswerProgress);
       socket.off('host:question_ended', onHostQuestionEnded);
+      socket.off('host:auto_run_updated', onAutoRunUpdated);
       socket.off('lobby_update', onLobbyUpdate);
       socket.off('host:quiz_finished', onQuizFinished);
       socket.off('host:quiz_reset', onQuizReset);
@@ -332,11 +417,28 @@ export function HostView({ socket, socketConnected }) {
   };
 
   const activeQuiz = hostState?.quiz;
+  const activeAutoRun = activeQuiz?.autoRun || { enabled: false, revealSeconds: 4, nextQuestionAt: null };
+  const activeAutoRunEnabled =
+    activeQuiz?.status === 'LOBBY' ? preferredAutoRun : Boolean(activeAutoRun.enabled);
+
   const timer = useServerTimer({
     expiresAt: activeQuiz?.questionExpiresAt,
     durationMs: activeQuiz?.questionDurationMs || 10000,
     clockOffsetMs,
     active: activeQuiz?.status === 'QUESTION_ACTIVE'
+  });
+
+  const isRevealingNext =
+    activeQuiz?.status === 'QUESTION_ENDED' &&
+    Boolean(activeAutoRun.enabled) &&
+    Boolean(activeAutoRun.nextQuestionAt) &&
+    activeQuiz.activeQuestionIndex + 1 < (activeQuiz.questions?.length || 0);
+
+  const revealTimer = useServerTimer({
+    expiresAt: activeAutoRun.nextQuestionAt,
+    durationMs: (activeAutoRun.revealSeconds || 4) * 1000,
+    clockOffsetMs,
+    active: isRevealingNext
   });
 
   if (!authenticated) {
@@ -379,6 +481,48 @@ export function HostView({ socket, socketConnected }) {
 
   const hasNextQuestion =
     activeQuiz && activeQuiz.activeQuestionIndex + 1 < activeQuiz.questions.length;
+
+  const qNum = activeQuiz?.activeQuestionIndex >= 0 ? activeQuiz.activeQuestionIndex + 1 : 0;
+  const totalQs = activeQuiz?.questions?.length || 0;
+  const timerWholeSec = Math.max(0, Math.ceil(timer.remainingMs / 1000));
+  const revealWholeSec = Math.max(1, Math.ceil(revealTimer.remainingMs / 1000));
+
+  let liveStatusPill = null;
+  if (activeQuiz) {
+    if (activeQuiz.status === 'QUESTION_ACTIVE' && activeAutoRun.enabled) {
+      liveStatusPill = (
+        <span className="pill accent">
+          AUTO-RUNNING (Q{qNum}/{totalQs} • {timerWholeSec}s left)
+        </span>
+      );
+    } else if (isRevealingNext) {
+      liveStatusPill = (
+        <span className="pill accent">
+          REVEALING LEADERBOARD ({revealWholeSec}s → Q{qNum + 1})
+        </span>
+      );
+    } else if (activeQuiz.status === 'FINISHED') {
+      liveStatusPill = <span className="pill live">FINISHED</span>;
+    } else if (activeQuiz.status === 'QUESTION_ACTIVE') {
+      liveStatusPill = (
+        <span className="pill warn">
+          MANUAL (Q{qNum}/{totalQs} • {timerWholeSec}s left)
+        </span>
+      );
+    } else if (activeQuiz.status === 'QUESTION_ENDED') {
+      liveStatusPill = (
+        <span className="pill warn">
+          PAUSED ON REVEAL (Q{qNum}/{totalQs})
+        </span>
+      );
+    } else {
+      liveStatusPill = (
+        <span className="pill">
+          LOBBY • {activeAutoRunEnabled ? 'AUTO-RUN ON' : 'MANUAL'}
+        </span>
+      );
+    }
+  }
 
   return (
     <div className="grid-2">
@@ -447,91 +591,39 @@ export function HostView({ socket, socketConnected }) {
                 />
               )}
 
-              <div className="actions-row">
-                {activeQuiz.status === 'LOBBY' && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busy || !socketConnected}
-                    onClick={() => runHostCommand('host:start_quiz')}
-                  >
-                    ▶ Start Show (Send Q1)
-                  </button>
-                )}
+              {isRevealingNext && (
+                <CountdownBar
+                  remainingMs={revealTimer.remainingMs}
+                  pct={revealTimer.pct}
+                  secondsLeft={revealTimer.secondsLeft}
+                  label={`Revealing Leaderboard → Q${qNum + 1}`}
+                />
+              )}
 
-                {activeQuiz.status === 'QUESTION_ACTIVE' && (
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={busy}
-                    onClick={() => runHostCommand('host:end_question')}
-                  >
-                    ■ End Question Early
-                  </button>
-                )}
-
-                {activeQuiz.status === 'QUESTION_ENDED' && hasNextQuestion && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={busy}
-                    onClick={() => runHostCommand('host:send_question')}
-                  >
-                    ▶ Send Question {activeQuiz.activeQuestionIndex + 2}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
-                  onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: false })}
-                >
-                  ↺ Reset Scores
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
-                  onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: true })}
-                >
-                  🗑 Clear All
-                </button>
-              </div>
-
-              <div className="section-divider">
+              <div className="section-divider" style={{ marginTop: 0, paddingTop: '0.85rem' }}>
                 <div className="card-header" style={{ marginBottom: '0.65rem' }}>
-                  <h2 className="card-title" style={{ fontSize: '0.98rem' }}>Start New Quiz Round</h2>
-                  {activeQuiz.status === 'QUESTION_ACTIVE' ? (
-                    <span className="pill warn">Wait for timer to end ({timer.secondsLeft}s)</span>
-                  ) : activeQuiz.status === 'LOBBY' ? (
-                    <span className="pill">Start Q1 first</span>
-                  ) : (
-                    <span className="pill live">Ready for New Quiz</span>
-                  )}
+                  <h2 className="card-title" style={{ fontSize: '0.98rem' }}>Quiz Flow & Auto-Run</h2>
+                  {liveStatusPill}
                 </div>
 
-                {quizzes.length > 1 && (
-                  <div className="field-group" style={{ marginBottom: '0.75rem' }}>
-                    <label className="field-label" htmlFor="new-quiz-target">
-                      Next Quiz Room
-                    </label>
-                    <select
-                      id="new-quiz-target"
-                      className="select"
-                      value={newQuizTargetId || selectedQuizId}
-                      onChange={(e) => setNewQuizTargetId(e.target.value)}
-                    >
-                      {quizzes.map((q) => (
-                        <option key={q.quizId} value={q.quizId}>
-                          {q.code} — {q.title} ({q.questions.length} Qs)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
                 <div className="control-row">
+                  <div className="segmented" role="group" aria-label="Auto-Run Quiz">
+                    <button
+                      type="button"
+                      className={activeAutoRunEnabled ? 'active' : ''}
+                      onClick={() => handleToggleAutoRun(true)}
+                    >
+                      Auto-Run Quiz: ON
+                    </button>
+                    <button
+                      type="button"
+                      className={!activeAutoRunEnabled ? 'active' : ''}
+                      onClick={() => handleToggleAutoRun(false)}
+                    >
+                      Auto-Run Quiz: OFF
+                    </button>
+                  </div>
+
                   <div className="segmented" role="group" aria-label="Score mode">
                     <button
                       type="button"
@@ -549,13 +641,20 @@ export function HostView({ socket, socketConnected }) {
                     </button>
                   </div>
 
-                  <label className="toggle-chip">
-                    <input
-                      type="checkbox"
-                      checked={newQuizAutoStart}
-                      onChange={(e) => setNewQuizAutoStart(e.target.checked)}
-                    />
-                    <span>Auto-start Q1</span>
+                  <label className="toggle-chip" htmlFor="reveal-sec-select">
+                    <span>Reveal</span>
+                    <select
+                      id="reveal-sec-select"
+                      value={revealSeconds}
+                      onChange={(e) => handleRevealSecondsChange(Number(e.target.value))}
+                      style={{ background: 'transparent', border: 0, fontWeight: 800, cursor: 'pointer' }}
+                    >
+                      <option value={2}>2s</option>
+                      <option value={3}>3s</option>
+                      <option value={4}>4s</option>
+                      <option value={5}>5s</option>
+                      <option value={8}>8s</option>
+                    </select>
                   </label>
 
                   {activeQuiz.status === 'QUESTION_ACTIVE' && (
@@ -566,29 +665,108 @@ export function HostView({ socket, socketConnected }) {
                         onChange={(e) => setQueuedNewQuiz(e.target.checked)}
                       />
                       <span>
-                        {queuedNewQuiz ? 'Queued — starts at 0.0s' : 'Queue after countdown'}
+                        {queuedNewQuiz ? 'Queued — restarts at 0.0s' : 'Queue restart after countdown'}
                       </span>
                     </label>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  className="btn btn-primary btn-block"
-                  disabled={
-                    busy ||
-                    !socketConnected ||
-                    activeQuiz.status === 'QUESTION_ACTIVE' ||
-                    activeQuiz.status === 'LOBBY'
-                  }
-                  onClick={() => startNewQuizRound()}
-                >
-                  {activeQuiz.status === 'QUESTION_ACTIVE'
-                    ? `Wait for timer to end (${timer.secondsLeft}s)`
-                    : newQuizAutoStart
-                      ? '▶ Start New Quiz (Auto-Start Q1)'
-                      : '↻ Start New Quiz'}
-                </button>
+                {quizzes.length > 1 && (
+                  <div className="field-group" style={{ marginBottom: '0.75rem' }}>
+                    <label className="field-label" htmlFor="new-quiz-target">
+                      Target Quiz for Start / Restart
+                    </label>
+                    <select
+                      id="new-quiz-target"
+                      className="select"
+                      value={newQuizTargetId || selectedQuizId}
+                      disabled={activeQuiz.status === 'QUESTION_ACTIVE'}
+                      onChange={(e) => setNewQuizTargetId(e.target.value)}
+                    >
+                      {quizzes.map((q) => (
+                        <option key={q.quizId} value={q.quizId}>
+                          {q.code} — {q.title} ({q.questions.length} Qs)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="actions-row">
+                  {activeQuiz.status === 'LOBBY' && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busy || !socketConnected}
+                      onClick={() =>
+                        activeAutoRunEnabled
+                          ? startNewQuizRound()
+                          : runHostCommand('host:start_quiz')
+                      }
+                    >
+                      {activeAutoRunEnabled ? '▶ Start Full Quiz' : '▶ Start Show (Q1 Manual)'}
+                    </button>
+                  )}
+
+                  {activeQuiz.status === 'QUESTION_ACTIVE' && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled
+                      >
+                        Wait for timer to end ({timer.secondsLeft}s)
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={busy}
+                        onClick={() => runHostCommand('host:end_question')}
+                      >
+                        ■ End Question Early
+                      </button>
+                    </>
+                  )}
+
+                  {(activeQuiz.status === 'QUESTION_ENDED' || activeQuiz.status === 'FINISHED') && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={busy || !socketConnected}
+                      onClick={() => startNewQuizRound()}
+                    >
+                      {activeAutoRunEnabled ? '↻ Restart Full Quiz' : '↻ Start New Quiz'}
+                    </button>
+                  )}
+
+                  {!activeAutoRunEnabled && activeQuiz.status === 'QUESTION_ENDED' && hasNextQuestion && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={busy}
+                      onClick={() => runHostCommand('host:send_question')}
+                    >
+                      ▶ Next Question (Q{activeQuiz.activeQuestionIndex + 2})
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
+                    onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: false })}
+                  >
+                    ↺ Reset Scores
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    disabled={busy || activeQuiz.status === 'QUESTION_ACTIVE'}
+                    onClick={() => runHostCommand('host:reset_quiz', { clearPlayers: true })}
+                  >
+                    🗑 Clear All
+                  </button>
+                </div>
               </div>
             </>
           )}

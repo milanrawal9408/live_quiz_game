@@ -14,7 +14,23 @@ import { Leaderboard } from '../components/Leaderboard.jsx';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
-export function PlayerView({ socket, socketConnected }) {
+function derivePhase(quiz, explicitPhase) {
+  if (explicitPhase) return explicitPhase;
+  if (quiz?.phase) return quiz.phase;
+  switch (quiz?.status) {
+    case 'QUESTION_ACTIVE':
+      return 'question_active';
+    case 'QUESTION_ENDED':
+      return 'question_ended';
+    case 'FINISHED':
+      return 'finished';
+    case 'LOBBY':
+    default:
+      return 'lobby';
+  }
+}
+
+export function PlayerView({ socket, socketConnected, retryTick = 0 }) {
   const saved = useMemo(() => getSavedSession(), []);
   const [quizCodeInput, setQuizCodeInput] = useState(saved.quizCode || '9PM-LIVE');
   const [nameInput, setNameInput] = useState(saved.playerName || '');
@@ -38,41 +54,179 @@ export function PlayerView({ socket, socketConnected }) {
   const submitLockRef = useRef(false);
   const sessionRef = useRef(null);
   sessionRef.current = sessionState;
+  const lastSnapshotRef = useRef(null);
 
-  const applySyncState = useCallback((data) => {
+  const mergeSyncState = useCallback((data) => {
     if (!data?.ok) return;
-    setClockOffsetMs(computeClockOffset(data.serverNow));
-    setSessionState(data);
-    setLeaderboard(data.leaderboard || { top: [], totalPlayers: 0, myRank: data.player?.rank });
+    const prevSnap = lastSnapshotRef.current;
 
-    if (data.activeQuestion) {
-      setActiveQuestion(data.activeQuestion);
-      setSelectedOption(data.activeQuestion.selectedOptionIndex ?? null);
-      setAnswerAck(
-        data.activeQuestion.hasAnswered
+    if (Number.isFinite(data.serverNow)) {
+      setClockOffsetMs(computeClockOffset(data.serverNow));
+    }
+
+    const incomingPhase = derivePhase(data.quiz, data.phase);
+
+    setSessionState((prev) => {
+      const base = prev || prevSnap?.sessionState || {};
+      const mergedQuiz = {
+        ...(base.quiz || {}),
+        ...(data.quiz || {}),
+        phase: incomingPhase
+      };
+      const mergedPlayer = {
+        ...(base.player || {}),
+        ...(data.player || {})
+      };
+      const nextSession = {
+        ...base,
+        ...data,
+        phase: incomingPhase,
+        quiz: mergedQuiz,
+        player: mergedPlayer
+      };
+
+      if (mergedPlayer.playerId && mergedQuiz.code) {
+        saveSession({
+          playerId: mergedPlayer.playerId,
+          playerName: mergedPlayer.name,
+          quizCode: mergedQuiz.code
+        });
+      }
+
+      lastSnapshotRef.current = {
+        ...(lastSnapshotRef.current || {}),
+        sessionState: nextSession
+      };
+      return nextSession;
+    });
+
+    setLeaderboard((prev) => {
+      const nextLb =
+        data.leaderboard && Array.isArray(data.leaderboard.top)
           ? {
-              accepted: true,
-              selectedOptionIndex: data.activeQuestion.selectedOptionIndex
+              top: data.leaderboard.top,
+              totalPlayers: data.leaderboard.totalPlayers ?? prev.totalPlayers ?? 0,
+              myRank: data.leaderboard.myRank ?? data.player?.rank ?? prev.myRank ?? null
             }
-          : null
-      );
+          : incomingPhase === 'lobby' && data.leaderboard
+            ? {
+                top: data.leaderboard.top || [],
+                totalPlayers: data.leaderboard.totalPlayers ?? 0,
+                myRank: data.leaderboard.myRank ?? null
+              }
+            : prev;
+      lastSnapshotRef.current = {
+        ...(lastSnapshotRef.current || {}),
+        leaderboard: nextLb
+      };
+      return nextLb;
+    });
+
+    if (incomingPhase === 'lobby') {
+      setActiveQuestion(null);
+      setLastResult(null);
+      setFinalResults(null);
+      setSelectedOption(null);
+      setAnswerAck(null);
+      setPersonalOutcome(null);
+      lastSnapshotRef.current = {
+        ...(lastSnapshotRef.current || {}),
+        activeQuestion: null,
+        lastResult: null,
+        finalResults: null
+      };
+      return;
+    }
+
+    if (incomingPhase === 'question_active') {
+      const nextActive =
+        data.activeQuestion ||
+        (data.question
+          ? {
+              questionIndex: data.question.questionIndex ?? data.questionIndex ?? 0,
+              totalQuestions: data.question.totalQuestions ?? data.totalQuestions ?? 0,
+              question: data.question,
+              startedAt: data.question.startedAt,
+              expiresAt: data.expiresAt ?? data.question.expiresAt,
+              durationMs: data.question.durationMs || 10000,
+              hasAnswered: Boolean(data.question.hasAnswered),
+              selectedOptionIndex: data.question.selectedOptionIndex ?? null
+            }
+          : null);
+
+      if (nextActive) {
+        setActiveQuestion(nextActive);
+        setSelectedOption((prevOpt) =>
+          nextActive.selectedOptionIndex !== undefined && nextActive.selectedOptionIndex !== null
+            ? nextActive.selectedOptionIndex
+            : prevOpt
+        );
+        setAnswerAck((prevAck) =>
+          nextActive.hasAnswered
+            ? {
+                accepted: true,
+                selectedOptionIndex: nextActive.selectedOptionIndex
+              }
+            : prevAck
+        );
+        lastSnapshotRef.current = {
+          ...(lastSnapshotRef.current || {}),
+          activeQuestion: nextActive,
+          lastResult: null,
+          finalResults: null
+        };
+      }
       setLastResult(null);
       setFinalResults(null);
       setPersonalOutcome(null);
-    } else {
-      setActiveQuestion(null);
-      setLastResult(data.lastQuestionResult || null);
-      setFinalResults(data.finalResults || null);
-      setPersonalOutcome(data.lastQuestionResult?.yourAnswer || null);
-      setSelectedOption(data.lastQuestionResult?.yourAnswer?.selectedOptionIndex ?? null);
-      setAnswerAck(null);
+      return;
     }
 
-    saveSession({
-      playerId: data.player.playerId,
-      playerName: data.player.name,
-      quizCode: data.quiz.code
-    });
+    if (incomingPhase === 'question_ended') {
+      setActiveQuestion(null);
+      if (data.lastQuestionResult) {
+        setLastResult(data.lastQuestionResult);
+        setPersonalOutcome(data.lastQuestionResult.yourAnswer || null);
+        if (data.lastQuestionResult.yourAnswer?.selectedOptionIndex !== undefined) {
+          setSelectedOption(data.lastQuestionResult.yourAnswer.selectedOptionIndex);
+        }
+        lastSnapshotRef.current = {
+          ...(lastSnapshotRef.current || {}),
+          activeQuestion: null,
+          lastResult: data.lastQuestionResult,
+          finalResults: null
+        };
+      }
+      setFinalResults(null);
+      setAnswerAck(null);
+      return;
+    }
+
+    if (incomingPhase === 'finished') {
+      setActiveQuestion(null);
+      if (data.lastQuestionResult) {
+        setLastResult(data.lastQuestionResult);
+        setPersonalOutcome(data.lastQuestionResult.yourAnswer || null);
+      }
+      const nextFinal =
+        data.finalResults ||
+        (data.leaderboard
+          ? {
+              podium: data.podium || data.leaderboard.top?.slice(0, 3) || [],
+              leaderboard: data.leaderboard,
+              totalQuestions: data.totalQuestions ?? data.quiz?.totalQuestions
+            }
+          : null);
+      if (nextFinal) {
+        setFinalResults(nextFinal);
+        lastSnapshotRef.current = {
+          ...(lastSnapshotRef.current || {}),
+          activeQuestion: null,
+          finalResults: nextFinal
+        };
+      }
+      setAnswerAck(null);
+    }
   }, []);
 
   // Load available quizzes for quick selection
@@ -87,26 +241,31 @@ export function PlayerView({ socket, socketConnected }) {
       .catch(() => {});
   }, []);
 
-  // Auto-rejoin on initial connect or socket reconnect when a saved session exists
+  // Auto-rejoin on initial connect, reconnect, or manual retry when a saved/active session exists
   const attemptAutoRejoin = useCallback(async () => {
     const currentSaved = getSavedSession();
-    const targetCode = sessionRef.current?.quiz?.code || currentSaved.quizCode;
-    const targetPlayerId = sessionRef.current?.player?.playerId || currentSaved.playerId;
+    const fallbackSnap = lastSnapshotRef.current?.sessionState;
+    const activeSession = sessionRef.current || fallbackSnap;
+    const targetQuizId = activeSession?.quiz?.quizId || null;
+    const targetCode = activeSession?.quiz?.code || currentSaved.quizCode;
+    const targetPlayerId = activeSession?.player?.playerId || currentSaved.playerId;
 
-    if (!targetCode || !targetPlayerId || (!currentSaved.playerName && !sessionRef.current)) {
+    if (!targetPlayerId || (!targetCode && !targetQuizId) || (!currentSaved.playerName && !activeSession)) {
       return;
     }
 
-    const res = await emitWithAck(socket, 'rejoin_quiz', {
+    const eventName = activeSession ? 'get_room_state' : 'rejoin_quiz';
+    const res = await emitWithAck(socket, eventName, {
+      quizId: targetQuizId,
       quizCode: targetCode,
       playerId: targetPlayerId
     });
 
     if (res?.ok) {
-      applySyncState(res);
+      mergeSyncState(res);
       setError('');
     }
-  }, [socket, applySyncState]);
+  }, [socket, mergeSyncState]);
 
   useEffect(() => {
     if (!socket) return undefined;
@@ -115,9 +274,17 @@ export function PlayerView({ socket, socketConnected }) {
       attemptAutoRejoin();
     }
 
+    const onSyncEvent = (payload) => {
+      if (payload?.ok) {
+        mergeSyncState(payload);
+        setError('');
+      }
+    };
+
     const onQuestionStarted = (payload) => {
       setClockOffsetMs(computeClockOffset(payload.serverNow));
-      setActiveQuestion({ ...payload, hasAnswered: false, selectedOptionIndex: null });
+      const nextActive = { ...payload, hasAnswered: false, selectedOptionIndex: null };
+      setActiveQuestion(nextActive);
       setLastResult(null);
       setFinalResults(null);
       setSelectedOption(null);
@@ -125,19 +292,30 @@ export function PlayerView({ socket, socketConnected }) {
       setPersonalOutcome(null);
       setAnswerCount(0);
       setError('');
-      setSessionState((prev) =>
-        prev
-          ? {
-              ...prev,
-              quiz: {
-                ...prev.quiz,
-                status: 'QUESTION_ACTIVE',
-                phase: 'question_active',
-                activeQuestionIndex: payload.questionIndex
-              }
-            }
-          : prev
-      );
+      setSessionState((prev) => {
+        const base = prev || lastSnapshotRef.current?.sessionState;
+        if (!base) return prev;
+        const nextSession = {
+          ...base,
+          phase: 'question_active',
+          quiz: {
+            ...base.quiz,
+            status: 'QUESTION_ACTIVE',
+            phase: 'question_active',
+            runId: payload.runId || base.quiz.runId,
+            autoRun: payload.autoRun || base.quiz.autoRun,
+            activeQuestionIndex: payload.questionIndex
+          }
+        };
+        lastSnapshotRef.current = {
+          ...(lastSnapshotRef.current || {}),
+          sessionState: nextSession,
+          activeQuestion: nextActive,
+          lastResult: null,
+          finalResults: null
+        };
+        return nextSession;
+      });
     };
 
     const onQuestionEnded = (payload) => {
@@ -157,7 +335,23 @@ export function PlayerView({ socket, socketConnected }) {
                 ...prev.quiz,
                 status: 'QUESTION_ENDED',
                 phase: 'question_ended',
+                autoRun: payload.autoRun || prev.quiz.autoRun,
                 activeQuestionIndex: payload.questionIndex
+              }
+            }
+          : prev
+      );
+    };
+
+    const onAutoRunUpdated = (payload) => {
+      setClockOffsetMs(computeClockOffset(payload.serverNow));
+      setSessionState((prev) =>
+        prev && prev.quiz.quizId === payload.quizId
+          ? {
+              ...prev,
+              quiz: {
+                ...prev.quiz,
+                autoRun: payload.autoRun || prev.quiz.autoRun
               }
             }
           : prev
@@ -226,19 +420,39 @@ export function PlayerView({ socket, socketConnected }) {
           totalPlayers: payload.leaderboard.totalPlayers ?? prev.totalPlayers
         }));
       }
-      setFinalResults({
+      const nextFinal = {
         podium: payload.podium || payload.leaderboard?.top?.slice(0, 3) || [],
         leaderboard: payload.leaderboard || { top: [], totalPlayers: 0 },
         totalQuestions: payload.totalQuestions
+      };
+      setFinalResults(nextFinal);
+      setSessionState((prev) => {
+        const base = prev || lastSnapshotRef.current?.sessionState;
+        if (!base) return prev;
+        const nextSession = {
+          ...base,
+          phase: 'finished',
+          quiz: {
+            ...base.quiz,
+            status: 'FINISHED',
+            phase: 'finished',
+            autoRun: payload.autoRun || base.quiz.autoRun
+          }
+        };
+        lastSnapshotRef.current = {
+          ...(lastSnapshotRef.current || {}),
+          sessionState: nextSession,
+          activeQuestion: null,
+          finalResults: nextFinal
+        };
+        return nextSession;
       });
-      setSessionState((prev) =>
-        prev ? { ...prev, quiz: { ...prev.quiz, status: 'FINISHED', phase: 'finished' } } : prev
-      );
     };
 
     const onQuizReset = (payload) => {
       if (payload.clearPlayers) {
         clearActiveQuizSession();
+        lastSnapshotRef.current = null;
         setSessionState(null);
         setActiveQuestion(null);
         setLastResult(null);
@@ -253,37 +467,53 @@ export function PlayerView({ socket, socketConnected }) {
       setPersonalOutcome(null);
       setAnswerCount(0);
       setError('');
-      setLeaderboard(payload.leaderboard || { top: [], totalPlayers: 0, myRank: null });
+      const nextLb = payload.leaderboard || { top: [], totalPlayers: 0, myRank: null };
+      setLeaderboard(nextLb);
       setSessionState((prev) => {
-        if (!prev) return prev;
-        const nextCode = payload.code || prev.quiz.code;
+        const base = prev || lastSnapshotRef.current?.sessionState;
+        if (!base) return prev;
+        const nextCode = payload.code || base.quiz.code;
         saveSession({
-          playerId: prev.player.playerId,
-          playerName: prev.player.name,
+          playerId: base.player.playerId,
+          playerName: base.player.name,
           quizCode: nextCode
         });
         const resetScores = payload.resetScores !== undefined ? payload.resetScores : true;
-        return {
-          ...prev,
+        const nextSession = {
+          ...base,
+          phase: 'lobby',
           quiz: {
-            ...prev.quiz,
-            quizId: payload.quizId || prev.quiz.quizId,
+            ...base.quiz,
+            quizId: payload.quizId || base.quiz.quizId,
             code: nextCode,
-            title: payload.title || prev.quiz.title,
-            totalQuestions: payload.totalQuestions ?? prev.quiz.totalQuestions,
+            title: payload.title || base.quiz.title,
+            totalQuestions: payload.totalQuestions ?? base.quiz.totalQuestions,
+            runId: payload.runId || base.quiz.runId,
+            autoRun: payload.autoRun || base.quiz.autoRun,
             status: 'LOBBY',
             phase: 'lobby',
             activeQuestionIndex: -1
           },
           player: resetScores
-            ? { ...prev.player, score: 0, correctCount: 0, accuracy: 0, rank: null }
-            : prev.player
+            ? { ...base.player, score: 0, correctCount: 0, accuracy: 0, rank: null }
+            : base.player
         };
+        lastSnapshotRef.current = {
+          sessionState: nextSession,
+          leaderboard: nextLb,
+          activeQuestion: null,
+          lastResult: null,
+          finalResults: null
+        };
+        return nextSession;
       });
     };
 
+    socket.on('rejoin_state', onSyncEvent);
+    socket.on('room_state', onSyncEvent);
     socket.on('question_started', onQuestionStarted);
     socket.on('question_ended', onQuestionEnded);
+    socket.on('auto_run_updated', onAutoRunUpdated);
     socket.on('leaderboard_update', onLeaderboardUpdate);
     socket.on('player_rank_update', onPlayerRankUpdate);
     socket.on('lobby_update', onLobbyUpdate);
@@ -293,8 +523,11 @@ export function PlayerView({ socket, socketConnected }) {
     socket.on('new_quiz_started', onQuizReset);
 
     return () => {
+      socket.off('rejoin_state', onSyncEvent);
+      socket.off('room_state', onSyncEvent);
       socket.off('question_started', onQuestionStarted);
       socket.off('question_ended', onQuestionEnded);
+      socket.off('auto_run_updated', onAutoRunUpdated);
       socket.off('leaderboard_update', onLeaderboardUpdate);
       socket.off('player_rank_update', onPlayerRankUpdate);
       socket.off('lobby_update', onLobbyUpdate);
@@ -303,7 +536,7 @@ export function PlayerView({ socket, socketConnected }) {
       socket.off('quiz_reset', onQuizReset);
       socket.off('new_quiz_started', onQuizReset);
     };
-  }, [socket, socketConnected, attemptAutoRejoin]);
+  }, [socket, socketConnected, retryTick, attemptAutoRejoin, mergeSyncState]);
 
   const handleJoin = async (e) => {
     e.preventDefault();
@@ -329,33 +562,38 @@ export function PlayerView({ socket, socketConnected }) {
       setError(res?.message || 'Unable to join quiz.');
       return;
     }
-    applySyncState(res);
+    mergeSyncState(res);
   };
 
   const handleLeaveRoom = () => {
     clearActiveQuizSession();
     resetPlayerId();
+    lastSnapshotRef.current = null;
     setSessionState(null);
     setActiveQuestion(null);
     setLastResult(null);
+    setFinalResults(null);
     setSelectedOption(null);
     setAnswerAck(null);
     setPersonalOutcome(null);
     setError('');
   };
 
+  const effectiveActiveQuestion = activeQuestion || lastSnapshotRef.current?.activeQuestion;
+
   const timer = useServerTimer({
-    expiresAt: activeQuestion?.expiresAt,
-    durationMs: activeQuestion?.durationMs || 10000,
+    expiresAt: effectiveActiveQuestion?.expiresAt,
+    durationMs: effectiveActiveQuestion?.durationMs || 10000,
     clockOffsetMs,
-    active: Boolean(activeQuestion)
+    active: Boolean(effectiveActiveQuestion)
   });
 
   // Throttled + locked submission to prevent double taps on patchy mobile connections
   const submitOption = useMemo(
     () =>
       throttleLeading(async (optionIndex) => {
-        if (!sessionRef.current || !activeQuestion || submitLockRef.current || answerAck) {
+        const activeSess = sessionRef.current || lastSnapshotRef.current?.sessionState;
+        if (!activeSess || !effectiveActiveQuestion || submitLockRef.current || answerAck) {
           return;
         }
         submitLockRef.current = true;
@@ -364,9 +602,9 @@ export function PlayerView({ socket, socketConnected }) {
         setError('');
 
         const res = await emitWithAck(socket, 'submit_answer', {
-          quizId: sessionRef.current.quiz.quizId,
-          playerId: sessionRef.current.player.playerId,
-          questionIndex: activeQuestion.questionIndex,
+          quizId: activeSess.quiz.quizId,
+          playerId: activeSess.player.playerId,
+          questionIndex: effectiveActiveQuestion.questionIndex,
           selectedOptionIndex: optionIndex
         });
 
@@ -385,11 +623,13 @@ export function PlayerView({ socket, socketConnected }) {
 
         setAnswerAck(res);
       }, 350),
-    [socket, activeQuestion, answerAck]
+    [socket, effectiveActiveQuestion, answerAck]
   );
 
+  const effectiveSession = sessionState || lastSnapshotRef.current?.sessionState;
+
   // Join Screen
-  if (!sessionState) {
+  if (!effectiveSession) {
     return (
       <div className="grid-2">
         <section className="card">
@@ -476,8 +716,22 @@ export function PlayerView({ socket, socketConnected }) {
     );
   }
 
-  const { quiz, player } = sessionState;
+  const { quiz, player } = effectiveSession;
+  const effectiveLastResult = lastResult || lastSnapshotRef.current?.lastResult;
   const isLocked = Boolean(answerAck) || submitting || timer.isExpired;
+  const playerAutoRun = quiz.autoRun || { enabled: false, revealSeconds: 4, nextQuestionAt: null };
+  const isWaitingNextAutoQuestion =
+    quiz.status === 'QUESTION_ENDED' &&
+    Boolean(playerAutoRun.enabled) &&
+    Boolean(playerAutoRun.nextQuestionAt) &&
+    !effectiveLastResult?.isLastQuestion;
+
+  const revealTimer = useServerTimer({
+    expiresAt: playerAutoRun.nextQuestionAt,
+    durationMs: (playerAutoRun.revealSeconds || 4) * 1000,
+    clockOffsetMs,
+    active: isWaitingNextAutoQuestion
+  });
 
   return (
     <div className="grid-2">
@@ -527,14 +781,14 @@ export function PlayerView({ socket, socketConnected }) {
         )}
 
         {/* Active 10-Second Question */}
-        {quiz.status === 'QUESTION_ACTIVE' && activeQuestion && (
+        {quiz.status === 'QUESTION_ACTIVE' && effectiveActiveQuestion && (
           <section className="card">
             <div className="card-header" style={{ marginBottom: '0.4rem' }}>
               <span className="pill accent">
-                Question {activeQuestion.questionIndex + 1} / {activeQuestion.totalQuestions}
+                Question {effectiveActiveQuestion.questionIndex + 1} / {effectiveActiveQuestion.totalQuestions}
               </span>
               <span className="pill">
-                {activeQuestion.question?.category || 'Trivia'} • {answerCount} answered
+                {effectiveActiveQuestion.question?.category || 'Trivia'} • {answerCount} answered
               </span>
             </div>
 
@@ -544,10 +798,10 @@ export function PlayerView({ socket, socketConnected }) {
               secondsLeft={timer.secondsLeft}
             />
 
-            <h2 className="question-text">{activeQuestion.question?.text}</h2>
+            <h2 className="question-text">{effectiveActiveQuestion.question?.text}</h2>
 
             <div className="options-list">
-              {(activeQuestion.question?.options || []).map((opt, idx) => {
+              {(effectiveActiveQuestion.question?.options || []).map((opt, idx) => {
                 const isSelected = selectedOption === idx;
                 return (
                   <button
@@ -584,11 +838,11 @@ export function PlayerView({ socket, socketConnected }) {
         )}
 
         {/* Question Reveal State (also shown above final podium when last question ends) */}
-        {(quiz.status === 'QUESTION_ENDED' || quiz.status === 'FINISHED') && lastResult && (
+        {(quiz.status === 'QUESTION_ENDED' || quiz.status === 'FINISHED') && effectiveLastResult && (
           <section className="card">
             <div className="card-header">
               <span className="pill">
-                Question {lastResult.questionIndex + 1} / {lastResult.totalQuestions} Complete
+                Question {effectiveLastResult.questionIndex + 1} / {effectiveLastResult.totalQuestions} Complete
               </span>
               {personalOutcome?.answered ? (
                 <span className={`pill ${personalOutcome.isCorrect ? 'live' : 'danger'}`}>
@@ -601,18 +855,18 @@ export function PlayerView({ socket, socketConnected }) {
               )}
             </div>
 
-            {lastResult.question?.text && (
+            {effectiveLastResult.question?.text && (
               <h2 className="question-text compact">
-                {lastResult.question.text}
+                {effectiveLastResult.question.text}
               </h2>
             )}
 
             <div className="options-list">
-              {(lastResult.question?.options || []).map((opt, idx) => {
-                const isCorrect = idx === lastResult.correctOptionIndex;
+              {(effectiveLastResult.question?.options || []).map((opt, idx) => {
+                const isCorrect = idx === effectiveLastResult.correctOptionIndex;
                 const isMine = selectedOption === idx;
-                const votes = lastResult.distribution?.[idx] || 0;
-                const pct = lastResult.totalVotes > 0 ? Math.round((votes / lastResult.totalVotes) * 100) : 0;
+                const votes = effectiveLastResult.distribution?.[idx] || 0;
+                const pct = effectiveLastResult.totalVotes > 0 ? Math.round((votes / effectiveLastResult.totalVotes) * 100) : 0;
 
                 return (
                   <div
@@ -631,10 +885,21 @@ export function PlayerView({ socket, socketConnected }) {
               })}
             </div>
 
-            {lastResult.explanation && (
+            {effectiveLastResult.explanation && (
               <p className="explanation-box">
-                💡 {lastResult.explanation}
+                💡 {effectiveLastResult.explanation}
               </p>
+            )}
+
+            {isWaitingNextAutoQuestion && (
+              <div className="waiting-banner" role="status">
+                <span>
+                  Next question (Q{effectiveLastResult.questionIndex + 2}/{effectiveLastResult.totalQuestions}) starting automatically...
+                </span>
+                <span className="pill accent">
+                  {Math.max(1, Math.ceil(revealTimer.remainingMs / 1000))}s
+                </span>
+              </div>
             )}
           </section>
         )}

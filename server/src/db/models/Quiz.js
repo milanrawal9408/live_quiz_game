@@ -46,6 +46,12 @@ const quizSchema = new mongoose.Schema(
     activeQuestionIndex: { type: Number, default: -1 },
     questionStartedAt: { type: Number, default: null },
     questionExpiresAt: { type: Number, default: null },
+    runId: { type: String, default: '' },
+    autoRun: {
+      enabled: { type: Boolean, default: false },
+      revealSeconds: { type: Number, default: 4, min: 1, max: 30 },
+      nextQuestionAt: { type: Number, default: null }
+    },
     questions: { type: [questionSchema], default: [] }
   },
   { timestamps: true }

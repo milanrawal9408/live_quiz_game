@@ -9,13 +9,17 @@ import { HostView } from './pages/HostView.jsx';
 export default function App() {
   const { theme, toggleTheme } = useTheme();
   const [mode, setMode] = useState('player'); // 'player' | 'host'
-  const [connStatus, setConnStatus] = useState('reconnecting'); // 'connected' | 'reconnecting' | 'offline'
+  const [connStatus, setConnStatus] = useState(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'reconnecting'
+  ); // 'connected' | 'reconnecting' | 'offline'
+  const [retryTick, setRetryTick] = useState(0);
 
   const socket = useMemo(() => createQuizSocket(), []);
 
   useEffect(() => {
     const onConnect = () => setConnStatus('connected');
     const onDisconnect = () => setConnStatus(navigator.onLine ? 'reconnecting' : 'offline');
+    const onConnectError = () => setConnStatus(navigator.onLine ? 'reconnecting' : 'offline');
     const onReconnectAttempt = () => setConnStatus(navigator.onLine ? 'reconnecting' : 'offline');
     const onOnline = () => {
       setConnStatus('reconnecting');
@@ -23,18 +27,29 @@ export default function App() {
     };
     const onOffline = () => setConnStatus('offline');
 
-    if (socket.connected) setConnStatus('connected');
-
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
     socket.io.on('reconnect_attempt', onReconnectAttempt);
+    socket.io.on('reconnect_error', onConnectError);
+    socket.io.on('reconnect', onConnect);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+
+    if (socket.connected) {
+      setConnStatus('connected');
+    } else {
+      setConnStatus(navigator.onLine ? 'reconnecting' : 'offline');
+      socket.connect();
+    }
 
     return () => {
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
       socket.io.off('reconnect_attempt', onReconnectAttempt);
+      socket.io.off('reconnect_error', onConnectError);
+      socket.io.off('reconnect', onConnect);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       socket.disconnect();
@@ -42,10 +57,13 @@ export default function App() {
   }, [socket]);
 
   const handleManualRetry = () => {
-    setConnStatus('reconnecting');
-    if (!socket.connected) {
-      socket.connect();
+    setRetryTick((n) => n + 1);
+    if (socket.connected) {
+      setConnStatus('connected');
+      return;
     }
+    setConnStatus(navigator.onLine ? 'reconnecting' : 'offline');
+    socket.connect();
   };
 
   return (
@@ -62,9 +80,17 @@ export default function App() {
         <ConnectionBanner status={connStatus} onRetry={handleManualRetry} />
 
         {mode === 'player' ? (
-          <PlayerView socket={socket} socketConnected={connStatus === 'connected'} />
+          <PlayerView
+            socket={socket}
+            socketConnected={connStatus === 'connected'}
+            retryTick={retryTick}
+          />
         ) : (
-          <HostView socket={socket} socketConnected={connStatus === 'connected'} />
+          <HostView
+            socket={socket}
+            socketConnected={connStatus === 'connected'}
+            retryTick={retryTick}
+          />
         )}
       </main>
     </div>

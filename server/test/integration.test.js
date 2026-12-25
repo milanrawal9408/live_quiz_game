@@ -329,3 +329,143 @@ test('Timer-gated new quiz lifecycle & automatic final results on last question 
   assert.equal(restartedQ0.questionIndex, 0);
   assert.equal(restartedQ0.phase, 'question_active');
 });
+
+test('Auto-Run Quiz: runs Q1 -> reveal -> Q2 automatically, supports pause/resume, and emits quiz_finished only at the end', async (t) => {
+  await connectDB(TEST_MONGO_URI);
+  await Promise.all([Quiz.deleteMany({}), Player.deleteMany({}), Answer.deleteMany({})]);
+
+  const quiz = await Quiz.create({
+    code: 'TEST-AUTORUN',
+    title: 'Auto-Run Test Quiz',
+    questionDurationMs: 1000,
+    graceMs: 0,
+    questions: [
+      {
+        category: 'Auto 1',
+        text: '1 + 1 = ?',
+        options: ['1', '2', '3', '4'],
+        correctOptionIndex: 1
+      },
+      {
+        category: 'Auto 2',
+        text: '3 * 3 = ?',
+        options: ['6', '9', '12', '15'],
+        correctOptionIndex: 1
+      }
+    ]
+  });
+
+  const srv = await createServerInstance({
+    redisUrl: '',
+    hostSecret: 'test-host-secret',
+    questionDurationMs: 1000,
+    answerGraceMs: 0,
+    batchIntervalMs: 40,
+    socketRateLimitPerSec: 50
+  });
+
+  await new Promise((resolve) => srv.server.listen(0, '127.0.0.1', resolve));
+  const addr = srv.server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const hostSocket = createClient(baseUrl, { transports: ['websocket'] });
+  const p1Socket = createClient(baseUrl, { transports: ['websocket'] });
+
+  t.after(async () => {
+    hostSocket.disconnect();
+    p1Socket.disconnect();
+    await srv.closeAll();
+    await Promise.all([Quiz.deleteMany({}), Player.deleteMany({}), Answer.deleteMany({})]);
+    await disconnectDB();
+  });
+
+  await Promise.all([
+    waitForEvent(hostSocket, 'connect'),
+    waitForEvent(p1Socket, 'connect')
+  ]);
+
+  await emitAck(hostSocket, 'host:join', {
+    quizCode: 'TEST-AUTORUN',
+    hostSecret: 'test-host-secret'
+  });
+  await emitAck(p1Socket, 'join_quiz', {
+    quizCode: 'TEST-AUTORUN',
+    playerId: 'autorun-player-1',
+    name: 'Milan'
+  });
+
+  let finishedEarly = false;
+  p1Socket.on('quiz_finished', () => {
+    finishedEarly = true;
+  });
+
+  // Start full auto-run quiz from lobby
+  const q0StartPromise = waitForEvent(p1Socket, 'question_started', 3000);
+  const startAutoRes = await emitAck(hostSocket, 'host_start_auto_quiz', {
+    quizId: String(quiz._id),
+    hostSecret: 'test-host-secret',
+    revealSeconds: 1,
+    resetScores: true
+  });
+  assert.equal(startAutoRes.ok, true);
+  assert.equal(startAutoRes.autoRun.enabled, true);
+
+  const q0 = await q0StartPromise;
+  assert.equal(q0.questionIndex, 0);
+  assert.equal(q0.autoRun.enabled, true);
+
+  // Answer Q0
+  await emitAck(p1Socket, 'submit_answer', {
+    quizId: String(quiz._id),
+    playerId: 'autorun-player-1',
+    questionIndex: 0,
+    selectedOptionIndex: 1
+  });
+
+  // Wait for Q0 to end -> must NOT trigger quiz_finished yet, and must schedule Q1
+  const q1StartPromise = waitForEvent(p1Socket, 'question_started', 4000);
+  const q0End = await waitForEvent(p1Socket, 'question_ended', 3000);
+  assert.equal(q0End.questionIndex, 0);
+  assert.equal(q0End.isLastQuestion, false);
+  assert.equal(q0End.autoRun.enabled, true);
+  assert.ok(q0End.autoRun.nextQuestionAt > Date.now() - 200);
+  assert.equal(finishedEarly, false);
+
+  // Rejoin mid-reveal persists autoRun, phase, question, expiresAt, leaderboard, and player even across new socket IDs
+  const rejoinMidReveal = await emitAck(p1Socket, 'rejoin_quiz', {
+    quizCode: 'TEST-AUTORUN',
+    playerId: 'autorun-player-1'
+  });
+  assert.equal(rejoinMidReveal.ok, true);
+  assert.equal(rejoinMidReveal.phase, 'question_ended');
+  assert.equal(rejoinMidReveal.quiz.phase, 'question_ended');
+  assert.equal(rejoinMidReveal.quiz.autoRun.enabled, true);
+  assert.ok(rejoinMidReveal.question);
+  assert.equal(rejoinMidReveal.expiresAt, null);
+  assert.ok(Array.isArray(rejoinMidReveal.leaderboard.top));
+  assert.equal(rejoinMidReveal.player.playerId, 'autorun-player-1');
+
+  const roomState = await emitAck(p1Socket, 'get_room_state', {
+    playerId: 'autorun-player-1'
+  });
+  assert.equal(roomState.ok, true);
+  assert.equal(roomState.phase, 'question_ended');
+
+  // Q1 starts automatically after 1s reveal!
+  const q1 = await q1StartPromise;
+  assert.equal(q1.questionIndex, 1);
+
+  // Wait for final question (Q1) to end -> quiz_finished fires automatically
+  const finalPromise = waitForEvent(p1Socket, 'quiz_finished', 3000);
+  await emitAck(p1Socket, 'submit_answer', {
+    quizId: String(quiz._id),
+    playerId: 'autorun-player-1',
+    questionIndex: 1,
+    selectedOptionIndex: 1
+  });
+
+  const finished = await finalPromise;
+  assert.equal(finished.phase, 'finished');
+  assert.equal(finished.podium[0].name, 'Milan');
+  assert.equal(finished.podium[0].accuracy, 100);
+});

@@ -34,7 +34,18 @@ export class QuizEngine {
     this.config = config;
     this.batcher = new BroadcastBatcher(io, config.batchIntervalMs);
     this.questionTimers = new Map(); // quizId -> Timeout
+    this.autoAdvanceTimers = new Map(); // quizId -> Timeout
     this.closingLocks = new Set(); // quizId currently closing a question
+  }
+
+  _normalizeAutoRun(autoRun) {
+    const rawSec = Number(autoRun?.revealSeconds);
+    const revealSeconds = Number.isFinite(rawSec) ? Math.max(1, Math.min(30, Math.round(rawSec))) : 4;
+    return {
+      enabled: Boolean(autoRun?.enabled),
+      revealSeconds,
+      nextQuestionAt: autoRun?.nextQuestionAt || null
+    };
   }
 
   _clearTimer(quizId) {
@@ -46,12 +57,29 @@ export class QuizEngine {
     }
   }
 
-  _scheduleQuestionEnd(quizId, questionIndex, delayMs) {
+  _clearAutoAdvanceTimer(quizId) {
+    const key = String(quizId);
+    const timer = this.autoAdvanceTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.autoAdvanceTimers.delete(key);
+    }
+  }
+
+  _clearAllTimers(quizId) {
+    this._clearTimer(quizId);
+    this._clearAutoAdvanceTimer(quizId);
+  }
+
+  _scheduleQuestionEnd(quizId, runId, questionIndex, delayMs) {
     const key = String(quizId);
     this._clearTimer(key);
     const safeDelay = Math.max(25, delayMs);
     const timer = setTimeout(() => {
-      this.endActiveQuestion(key, { expectedQuestionIndex: questionIndex }).catch((err) => {
+      this.endActiveQuestion(key, {
+        expectedQuestionIndex: questionIndex,
+        expectedRunId: runId
+      }).catch((err) => {
         console.error(`[QuizEngine] Auto-end question failed for ${key}:`, err);
       });
     }, safeDelay);
@@ -59,6 +87,32 @@ export class QuizEngine {
       timer.unref();
     }
     this.questionTimers.set(key, timer);
+  }
+
+  _scheduleAutoAdvance(quizId, runId, fromQuestionIndex, delayMs) {
+    const key = String(quizId);
+    this._clearAutoAdvanceTimer(key);
+    const safeDelay = Math.max(50, delayMs);
+    const timer = setTimeout(async () => {
+      this.autoAdvanceTimers.delete(key);
+      try {
+        const quiz = await Quiz.findById(key);
+        if (!quiz || (runId && quiz.runId !== runId)) return;
+        if (quiz.status !== 'QUESTION_ENDED' || quiz.activeQuestionIndex !== fromQuestionIndex) return;
+        if (!quiz.autoRun?.enabled) return;
+        const nextIdx = fromQuestionIndex + 1;
+        if (nextIdx >= quiz.questions.length) return;
+        quiz.autoRun.nextQuestionAt = null;
+        await quiz.save();
+        await this.startQuestion(key, nextIdx, { expectedRunId: runId });
+      } catch (err) {
+        console.error(`[QuizEngine] Auto-advance failed for ${key}:`, err);
+      }
+    }, safeDelay);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.autoAdvanceTimers.set(key, timer);
   }
 
   async _hydrateQuizPlayersIfNeeded(quizId) {
@@ -202,20 +256,35 @@ export class QuizEngine {
   }
 
   async rejoinQuiz({ quizCode, quizId, playerId }) {
-    if (!playerId) {
+    const cleanPlayerId = typeof playerId === 'string' ? playerId.trim() : '';
+    if (!cleanPlayerId) {
       return { ok: false, code: 'MISSING_PLAYER_ID', message: 'No reconnect token provided.' };
     }
 
-    const quiz = await this.findQuiz({ quizId, quizCode });
+    let quiz = await this.findQuiz({ quizId, quizCode });
+    let playerDoc = quiz
+      ? await Player.findOneAndUpdate(
+          { quizId: quiz._id, playerId: cleanPlayerId },
+          { $set: { connected: true, lastSeenAt: new Date() } },
+          { new: true }
+        )
+      : null;
+
+    // Fallback: if the host moved players or the client lacked quizCode, resolve by persistent playerId
+    if (!playerDoc) {
+      playerDoc = await Player.findOneAndUpdate(
+        { playerId: cleanPlayerId },
+        { $set: { connected: true, lastSeenAt: new Date() } },
+        { sort: { lastSeenAt: -1 }, new: true }
+      );
+      if (playerDoc) {
+        quiz = await Quiz.findById(playerDoc.quizId);
+      }
+    }
+
     if (!quiz) {
       return { ok: false, code: 'QUIZ_NOT_FOUND', message: 'Quiz room not found.' };
     }
-
-    const playerDoc = await Player.findOneAndUpdate(
-      { quizId: quiz._id, playerId: String(playerId).trim() },
-      { $set: { connected: true, lastSeenAt: new Date() } },
-      { new: true }
-    );
 
     if (!playerDoc) {
       return {
@@ -253,11 +322,24 @@ export class QuizEngine {
         if (!this.questionTimers.has(docId)) {
           this._scheduleQuestionEnd(
             docId,
+            quiz.runId,
             quiz.activeQuestionIndex,
             quiz.questionExpiresAt + graceMs - Date.now() + 25
           );
         }
       }
+    } else if (
+      quiz.status === 'QUESTION_ENDED' &&
+      quiz.autoRun?.enabled &&
+      quiz.activeQuestionIndex >= 0 &&
+      quiz.activeQuestionIndex + 1 < quiz.questions.length &&
+      !this.autoAdvanceTimers.has(docId)
+    ) {
+      const revealMs = this._normalizeAutoRun(quiz.autoRun).revealSeconds * 1000;
+      const delay = quiz.autoRun.nextQuestionAt
+        ? Math.max(50, quiz.autoRun.nextQuestionAt - Date.now())
+        : revealMs;
+      this._scheduleAutoAdvance(docId, quiz.runId, quiz.activeQuestionIndex, delay);
     }
 
     const [leaderboard, rankInfo] = await Promise.all([
@@ -350,9 +432,38 @@ export class QuizEngine {
       };
     }
 
+    const topLevelPhase = statusToPhase(quiz.status);
+    const topLevelQuestion = activeQuestion
+      ? {
+          ...activeQuestion.question,
+          questionIndex: activeQuestion.questionIndex,
+          totalQuestions: activeQuestion.totalQuestions,
+          startedAt: activeQuestion.startedAt,
+          expiresAt: activeQuestion.expiresAt,
+          durationMs: activeQuestion.durationMs,
+          hasAnswered: activeQuestion.hasAnswered,
+          selectedOptionIndex: activeQuestion.selectedOptionIndex
+        }
+      : lastQuestionResult
+        ? {
+            ...lastQuestionResult.question,
+            questionIndex: lastQuestionResult.questionIndex,
+            totalQuestions: lastQuestionResult.totalQuestions,
+            correctOptionIndex: lastQuestionResult.correctOptionIndex,
+            explanation: lastQuestionResult.explanation,
+            distribution: lastQuestionResult.distribution,
+            totalVotes: lastQuestionResult.totalVotes
+          }
+        : null;
+
     return {
       ok: true,
       serverNow: now,
+      phase: topLevelPhase,
+      questionIndex: quiz.activeQuestionIndex,
+      totalQuestions,
+      question: topLevelQuestion,
+      expiresAt: activeQuestion?.expiresAt ?? null,
       quiz: {
         quizId: docId,
         code: quiz.code,
@@ -360,7 +471,9 @@ export class QuizEngine {
         description: quiz.description,
         scheduledFor: quiz.scheduledFor,
         status: quiz.status,
-        phase: statusToPhase(quiz.status),
+        phase: topLevelPhase,
+        runId: quiz.runId || '',
+        autoRun: this._normalizeAutoRun(quiz.autoRun),
         questionIndex: quiz.activeQuestionIndex,
         activeQuestionIndex: quiz.activeQuestionIndex,
         totalQuestions,
@@ -427,6 +540,8 @@ export class QuizEngine {
         scheduledFor: quiz.scheduledFor,
         status: quiz.status,
         phase: statusToPhase(quiz.status),
+        runId: quiz.runId || '',
+        autoRun: this._normalizeAutoRun(quiz.autoRun),
         questionIndex: quiz.activeQuestionIndex,
         activeQuestionIndex: quiz.activeQuestionIndex,
         questionStartedAt: quiz.questionStartedAt,
@@ -442,10 +557,14 @@ export class QuizEngine {
     };
   }
 
-  async startQuestion(quizId, requestedIndex = null) {
+  async startQuestion(quizId, requestedIndex = null, { expectedRunId = null } = {}) {
     const quiz = await Quiz.findById(quizId);
     if (!quiz) {
       return { ok: false, code: 'QUIZ_NOT_FOUND', message: 'Quiz not found.' };
+    }
+
+    if (expectedRunId && quiz.runId !== expectedRunId) {
+      return { ok: false, code: 'STALE_RUN', message: 'Quiz run has changed.' };
     }
 
     if (quiz.status === 'QUESTION_ACTIVE') {
@@ -480,19 +599,29 @@ export class QuizEngine {
     }
 
     const docId = String(quiz._id);
+    this._clearAutoAdvanceTimer(docId);
+
     const durationMs = quiz.questionDurationMs || this.config.questionDurationMs;
     const graceMs = quiz.graceMs ?? this.config.answerGraceMs;
     const startedAt = Date.now();
     const expiresAt = startedAt + durationMs;
     const q = quiz.questions[nextIndex];
 
+    if (!quiz.runId) {
+      quiz.runId = crypto.randomUUID();
+    }
     quiz.status = 'QUESTION_ACTIVE';
     quiz.activeQuestionIndex = nextIndex;
     quiz.questionStartedAt = startedAt;
     quiz.questionExpiresAt = expiresAt;
+    quiz.autoRun = {
+      ...this._normalizeAutoRun(quiz.autoRun),
+      nextQuestionAt: null
+    };
     await quiz.save();
 
     await this.stateStore.setActiveQuestion(docId, {
+      runId: quiz.runId,
       questionIndex: nextIndex,
       startedAt,
       expiresAt,
@@ -503,11 +632,13 @@ export class QuizEngine {
       status: 'QUESTION_ACTIVE'
     });
 
-    this._scheduleQuestionEnd(docId, nextIndex, durationMs + graceMs + 25);
+    this._scheduleQuestionEnd(docId, quiz.runId, nextIndex, durationMs + graceMs + 25);
 
     const playerPayload = {
       quizId: docId,
       code: quiz.code,
+      runId: quiz.runId,
+      autoRun: this._normalizeAutoRun(quiz.autoRun),
       phase: 'question_active',
       status: 'QUESTION_ACTIVE',
       questionIndex: nextIndex,
@@ -701,7 +832,7 @@ export class QuizEngine {
     };
   }
 
-  async endActiveQuestion(quizId, { expectedQuestionIndex = null } = {}) {
+  async endActiveQuestion(quizId, { expectedQuestionIndex = null, expectedRunId = null } = {}) {
     const docId = String(quizId);
     if (this.closingLocks.has(docId)) {
       return { ok: false, code: 'CLOSING_IN_PROGRESS' };
@@ -713,6 +844,10 @@ export class QuizEngine {
       const quiz = await Quiz.findById(docId);
       if (!quiz) {
         return { ok: false, code: 'QUIZ_NOT_FOUND', message: 'Quiz not found.' };
+      }
+
+      if (expectedRunId && quiz.runId && quiz.runId !== expectedRunId) {
+        return { ok: false, code: 'STALE_RUN', message: 'Quiz run has changed.' };
       }
 
       if (quiz.status !== 'QUESTION_ACTIVE') {
@@ -731,8 +866,17 @@ export class QuizEngine {
       const q = quiz.questions[qIndex];
       const totalQuestions = quiz.questions.length;
       const isLastQuestion = qIndex >= totalQuestions - 1;
+      const normalizedAutoRun = this._normalizeAutoRun(quiz.autoRun);
+      const willAutoAdvance = !isLastQuestion && normalizedAutoRun.enabled;
+      const nextQuestionAt = willAutoAdvance
+        ? Date.now() + normalizedAutoRun.revealSeconds * 1000
+        : null;
 
       quiz.status = 'QUESTION_ENDED';
+      quiz.autoRun = {
+        ...normalizedAutoRun,
+        nextQuestionAt
+      };
       await quiz.save();
       await this.stateStore.updateQuestionStatus(docId, 'QUESTION_ENDED');
 
@@ -746,6 +890,8 @@ export class QuizEngine {
       const now = Date.now();
       const endPayload = {
         quizId: docId,
+        runId: quiz.runId || '',
+        autoRun: this._normalizeAutoRun(quiz.autoRun),
         phase: 'question_ended',
         status: 'QUESTION_ENDED',
         questionIndex: qIndex,
@@ -819,6 +965,15 @@ export class QuizEngine {
         return { ok: true, ...endPayload, leaderboard: finishedPayload.leaderboard, finalResults: finishedPayload };
       }
 
+      if (willAutoAdvance) {
+        this._scheduleAutoAdvance(
+          docId,
+          quiz.runId,
+          qIndex,
+          normalizedAutoRun.revealSeconds * 1000
+        );
+      }
+
       return { ok: true, ...endPayload, leaderboard };
     } finally {
       this.closingLocks.delete(docId);
@@ -827,9 +982,14 @@ export class QuizEngine {
 
   async _finalizeQuiz(quiz, lastQuestionResult = null) {
     const docId = String(quiz._id);
+    this._clearAutoAdvanceTimer(docId);
     await this.batcher.flush();
 
     quiz.status = 'FINISHED';
+    quiz.autoRun = {
+      ...this._normalizeAutoRun(quiz.autoRun),
+      nextQuestionAt: null
+    };
     await quiz.save();
     await this.stateStore.updateQuestionStatus(docId, 'FINISHED');
 
@@ -838,6 +998,8 @@ export class QuizEngine {
       quizId: docId,
       code: quiz.code,
       title: quiz.title,
+      runId: quiz.runId || '',
+      autoRun: this._normalizeAutoRun(quiz.autoRun),
       phase: 'finished',
       status: 'FINISHED',
       questionIndex: quiz.activeQuestionIndex,
@@ -919,12 +1081,18 @@ export class QuizEngine {
       };
     }
 
-    this._clearTimer(docId);
+    this._clearAllTimers(docId);
 
     quiz.status = 'LOBBY';
     quiz.activeQuestionIndex = -1;
     quiz.questionStartedAt = null;
     quiz.questionExpiresAt = null;
+    quiz.runId = crypto.randomUUID();
+    quiz.autoRun = {
+      enabled: false,
+      revealSeconds: this._normalizeAutoRun(quiz.autoRun).revealSeconds,
+      nextQuestionAt: null
+    };
     await quiz.save();
 
     await Answer.deleteMany({ quizId: quiz._id });
@@ -946,6 +1114,8 @@ export class QuizEngine {
       code: quiz.code,
       title: quiz.title,
       totalQuestions: quiz.questions.length,
+      runId: quiz.runId,
+      autoRun: this._normalizeAutoRun(quiz.autoRun),
       status: 'LOBBY',
       phase: 'lobby',
       questionIndex: -1,
@@ -960,9 +1130,89 @@ export class QuizEngine {
     return { ok: true, ...payload };
   }
 
+  async setAutoRun(quizId, { enabled, revealSeconds } = {}) {
+    const docId = String(quizId);
+    const quiz = await Quiz.findById(docId);
+    if (!quiz) {
+      return { ok: false, code: 'QUIZ_NOT_FOUND', message: 'Quiz not found.' };
+    }
+
+    const current = this._normalizeAutoRun(quiz.autoRun);
+    const nextEnabled = enabled !== undefined ? Boolean(enabled) : current.enabled;
+    const nextRevealSec =
+      revealSeconds !== undefined
+        ? Math.max(1, Math.min(30, Math.round(Number(revealSeconds) || current.revealSeconds)))
+        : current.revealSeconds;
+
+    let nextQuestionAt = null;
+    if (!nextEnabled) {
+      this._clearAutoAdvanceTimer(docId);
+    } else if (
+      quiz.status === 'QUESTION_ENDED' &&
+      quiz.activeQuestionIndex >= 0 &&
+      quiz.activeQuestionIndex + 1 < quiz.questions.length
+    ) {
+      if (!quiz.runId) {
+        quiz.runId = crypto.randomUUID();
+      }
+      nextQuestionAt = Date.now() + nextRevealSec * 1000;
+      this._scheduleAutoAdvance(
+        docId,
+        quiz.runId,
+        quiz.activeQuestionIndex,
+        nextRevealSec * 1000
+      );
+    }
+
+    quiz.autoRun = {
+      enabled: nextEnabled,
+      revealSeconds: nextRevealSec,
+      nextQuestionAt
+    };
+    await quiz.save();
+
+    const payload = {
+      quizId: docId,
+      runId: quiz.runId || '',
+      phase: statusToPhase(quiz.status),
+      status: quiz.status,
+      questionIndex: quiz.activeQuestionIndex,
+      autoRun: this._normalizeAutoRun(quiz.autoRun),
+      serverNow: Date.now()
+    };
+
+    this.io.to(quizRoom(docId)).emit('auto_run_updated', payload);
+    this.io.to(hostRoom(docId)).emit('host:auto_run_updated', payload);
+
+    return { ok: true, ...payload };
+  }
+
+  async startAutoQuiz(
+    quizId,
+    { targetQuizId = null, resetScores = true, revealSeconds = 4, cycleNext = false } = {}
+  ) {
+    return this.startNewQuiz(quizId, {
+      targetQuizId,
+      resetScores,
+      autoStart: true,
+      autoRun: true,
+      revealSeconds,
+      cycleNext,
+      allowFromLobby: true
+    });
+  }
+
   async startNewQuiz(
     quizId,
-    { targetQuizId = null, resetScores = true, autoStart = false, cycleNext = false } = {}
+    {
+      targetQuizId = null,
+      resetScores = true,
+      autoStart = false,
+      autoRun = false,
+      revealSeconds = null,
+      cycleNext = false,
+      allowFromLobby = false
+    } = {}
   ) {
     const docId = String(quizId);
     const quiz = await Quiz.findById(docId);
@@ -978,7 +1228,12 @@ export class QuizEngine {
       };
     }
 
-    if (quiz.status !== 'QUESTION_ENDED' && quiz.status !== 'FINISHED') {
+    const canStartFromLobby = allowFromLobby || Boolean(autoRun);
+    if (
+      quiz.status !== 'QUESTION_ENDED' &&
+      quiz.status !== 'FINISHED' &&
+      !(canStartFromLobby && quiz.status === 'LOBBY')
+    ) {
       return {
         ok: false,
         code: 'INVALID_PHASE',
@@ -1002,14 +1257,26 @@ export class QuizEngine {
     }
 
     const destId = String(destQuiz._id);
-    this._clearTimer(docId);
-    this._clearTimer(destId);
+    this._clearAllTimers(docId);
+    this._clearAllTimers(destId);
+
+    const newRunId = crypto.randomUUID();
+    const baseRevealSec =
+      revealSeconds !== null && revealSeconds !== undefined
+        ? Math.max(1, Math.min(30, Math.round(Number(revealSeconds) || 4)))
+        : this._normalizeAutoRun(destQuiz.autoRun).revealSeconds;
 
     if (destId !== docId) {
       quiz.status = 'LOBBY';
       quiz.activeQuestionIndex = -1;
       quiz.questionStartedAt = null;
       quiz.questionExpiresAt = null;
+      quiz.runId = crypto.randomUUID();
+      quiz.autoRun = {
+        enabled: false,
+        revealSeconds: this._normalizeAutoRun(quiz.autoRun).revealSeconds,
+        nextQuestionAt: null
+      };
       await quiz.save();
       await Answer.deleteMany({ quizId: quiz._id });
       await this.stateStore.clearQuizHotState(docId);
@@ -1019,6 +1286,12 @@ export class QuizEngine {
     destQuiz.activeQuestionIndex = -1;
     destQuiz.questionStartedAt = null;
     destQuiz.questionExpiresAt = null;
+    destQuiz.runId = newRunId;
+    destQuiz.autoRun = {
+      enabled: Boolean(autoRun),
+      revealSeconds: baseRevealSec,
+      nextQuestionAt: null
+    };
     await destQuiz.save();
 
     await Answer.deleteMany({ quizId: destQuiz._id });
@@ -1084,6 +1357,9 @@ export class QuizEngine {
 
     const leaderboard = await this.stateStore.getLeaderboard(destId, 50);
     const now = Date.now();
+    const shouldStartQ1 = Boolean(autoStart || autoRun);
+    const normalizedAutoRun = this._normalizeAutoRun(destQuiz.autoRun);
+
     const playerEventPayload = {
       quizId: destId,
       previousQuizId: docId,
@@ -1094,12 +1370,14 @@ export class QuizEngine {
       totalQuestions: destQuiz.questions.length,
       questionDurationMs: destQuiz.questionDurationMs,
       graceMs: destQuiz.graceMs,
+      runId: newRunId,
+      autoRun: normalizedAutoRun,
       status: 'LOBBY',
       phase: 'lobby',
       questionIndex: -1,
       activeQuestionIndex: -1,
       resetScores,
-      autoStart: Boolean(autoStart),
+      autoStart: shouldStartQ1,
       clearPlayers: false,
       leaderboard,
       serverNow: now
@@ -1116,6 +1394,8 @@ export class QuizEngine {
         scheduledFor: destQuiz.scheduledFor,
         status: 'LOBBY',
         phase: 'lobby',
+        runId: newRunId,
+        autoRun: normalizedAutoRun,
         questionIndex: -1,
         activeQuestionIndex: -1,
         questionStartedAt: null,
@@ -1155,8 +1435,8 @@ export class QuizEngine {
       })
     );
 
-    if (autoStart) {
-      const q1 = await this.startQuestion(destId, 0);
+    if (shouldStartQ1) {
+      const q1 = await this.startQuestion(destId, 0, { expectedRunId: newRunId });
       return { ok: true, ...hostEventPayload, firstQuestion: q1 };
     }
 
@@ -1173,6 +1453,10 @@ export class QuizEngine {
       clearTimeout(timer);
     }
     this.questionTimers.clear();
+    for (const timer of this.autoAdvanceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.autoAdvanceTimers.clear();
     this.batcher.stop();
   }
 }
